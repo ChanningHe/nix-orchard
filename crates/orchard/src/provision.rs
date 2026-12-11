@@ -31,6 +31,11 @@ const MIB: u64 = 1024 * 1024;
 const PROVISION_HEADROOM_BYTES: u64 = 3 * 1024 * MIB;
 /// Encrypted SystemOS cryptex download (2.3 GiB measured for 26B123), rounded up.
 const SYSTEMOS_AEA_DOWNLOAD_BYTES: u64 = 2356 * MIB;
+/// apfs-fuse inflates a decmpfs-compressed file whole in RAM on open; the
+/// largest dyld subcache (`.dyldlinkedit`) is 1.6 GiB for 26B123.
+const PROVISION_VM_MEMORY_MIB: u64 = 3072;
+/// 3x the measured helper VM run (111 s for 26B123 with nopac), rounded up to 30 s.
+const PROVISION_VM_TIMEOUT_SECS: u64 = 360;
 
 #[derive(Debug, Clone)]
 enum IpswSource {
@@ -739,7 +744,7 @@ fn build_hfs_image_via_ch(
         .arg(&cfg.tools.provision_initrd)
         .args(["--cmdline", &cmdline])
         .args(["--cpus", "boot=4,nested=off,core_scheduling=off"])
-        .args(["--memory", "size=1024M"])
+        .args(["--memory", &format!("size={PROVISION_VM_MEMORY_MIB}M")])
         .args([
             "--disk",
             &disk_ro,
@@ -761,7 +766,7 @@ fn build_hfs_image_via_ch(
     );
     let mut vm = ManagedChild::spawn(ch_cmd, "cloud-hypervisor-provision")
         .map_err(|e| format!("failed to spawn cloud-hypervisor provision VM: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + Duration::from_secs(PROVISION_VM_TIMEOUT_SECS);
 
     loop {
         if sys::shutdown_requested() {
@@ -771,7 +776,9 @@ fn build_hfs_image_via_ch(
             Ok(Some(_status)) => break,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    return Err("timed out (300s) waiting for Cloud Hypervisor provision VM".into());
+                    return Err(format!(
+                        "timed out ({PROVISION_VM_TIMEOUT_SECS}s) waiting for Cloud Hypervisor provision VM"
+                    ));
                 }
                 thread::sleep(Duration::from_millis(100));
             }

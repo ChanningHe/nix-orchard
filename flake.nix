@@ -62,6 +62,7 @@
       provisionInitrd = import ./image/mk-provision-initrd.nix {
         inherit pkgs guestKernel guestTools;
         rewriteMachoTree = xnulinux-nopac.packages.${system}.rewrite-macho-tree;
+        rewriteDyldCache = xnulinux-nopac.packages.${system}.rewrite-dyld-cache;
       };
 
       prepareExternalRootfs = pkgs.writeShellApplication {
@@ -407,6 +408,7 @@
           test -s "${provisionInitrd}"
           gzip -dc "${provisionInitrd}" | cpio -t --quiet > "$TMPDIR/toc.txt"
           for entry in init bin/busybox bin/apfs-fuse bin/mkfs.hfsplus bin/rewrite-macho-tree \
+                       bin/rewrite-dyld-cache \
                        lib/modules/fuse.ko lib/modules/hfsplus.ko \
                        overlay/sbin/orchard-ifconfig overlay/sbin/orchard-mount-nfs overlay/sbin/orchard-ext-ctl \
                        overlay/private/etc/orchard-ext-init.sh \

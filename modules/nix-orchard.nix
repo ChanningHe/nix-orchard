@@ -16,6 +16,7 @@ let
   provisionInitrd = import ../image/mk-provision-initrd.nix {
     inherit pkgs guestKernel guestTools;
     rewriteMachoTree = xnulinux-nopac.packages.${system}.rewrite-macho-tree;
+    rewriteDyldCache = xnulinux-nopac.packages.${system}.rewrite-dyld-cache;
   };
   autoProvision = cfg.diskImage == null;
 
