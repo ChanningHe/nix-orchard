@@ -1,0 +1,751 @@
+//! Strongly-typed `Config` loaded from `--config`, `$ORCHARD_CONFIG`, or
+//! `/etc/nix-orchard/config.json`.
+
+use crate::json::{self, JsonValue};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/nix-orchard/config.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    SshNg,
+    ExternalBuilder,
+}
+
+impl Mode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Mode::SshNg => "ssh-ng",
+            Mode::ExternalBuilder => "external-builder",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "ssh-ng" => Ok(Mode::SshNg),
+            "external-builder" => Ok(Mode::ExternalBuilder),
+            other => Err(format!("invalid mode '{other}' (expected 'ssh-ng' or 'external-builder')")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    CloudHypervisor,
+    Qemu,
+}
+
+impl Backend {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Backend::CloudHypervisor => "cloud-hypervisor",
+            Backend::Qemu => "qemu",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "cloud-hypervisor" => Ok(Backend::CloudHypervisor),
+            "qemu" => Ok(Backend::Qemu),
+            other => Err(format!("invalid backend '{other}' (expected 'cloud-hypervisor' or 'qemu')")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    Auto,
+    None,
+    Zstd,
+    Xz,
+    Gzip,
+    Bzip2,
+}
+
+impl Compression {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Compression::Auto => "auto",
+            Compression::None => "none",
+            Compression::Zstd => "zstd",
+            Compression::Xz => "xz",
+            Compression::Gzip => "gzip",
+            Compression::Bzip2 => "bzip2",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Compression::Auto),
+            "none" => Ok(Compression::None),
+            "zstd" => Ok(Compression::Zstd),
+            "xz" => Ok(Compression::Xz),
+            "gzip" => Ok(Compression::Gzip),
+            "bzip2" => Ok(Compression::Bzip2),
+            other => Err(format!("invalid compression '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactSpec {
+    pub path: Option<PathBuf>,
+    pub url: Option<String>,
+    pub sha256: Option<String>,
+    pub compression: Compression,
+    pub extract_member: Option<String>,
+    pub headers_file: Option<PathBuf>,
+}
+
+impl ArtifactSpec {
+    pub fn needs_fetch(&self) -> bool {
+        if self.url.is_some() || self.extract_member.is_some() {
+            return true;
+        }
+        if self.compression != Compression::None {
+            if self.compression != Compression::Auto {
+                return true;
+            }
+            if let Some(p) = &self.path {
+                let s = p.to_string_lossy();
+                if s.ends_with(".zst")
+                    || s.ends_with(".zstd")
+                    || s.ends_with(".xz")
+                    || s.ends_with(".gz")
+                    || s.ends_with(".tgz")
+                    || s.ends_with(".bz2")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn from_json(v: &JsonValue, field_name: &str) -> Result<Self, String> {
+        if let Some(s) = v.as_str() {
+            let is_url = s.starts_with("http://") || s.starts_with("https://") || s.starts_with("file://");
+            return Ok(ArtifactSpec {
+                path: if is_url { None } else { Some(PathBuf::from(s)) },
+                url: if is_url { Some(s.to_string()) } else { None },
+                sha256: None,
+                compression: Compression::Auto,
+                extract_member: None,
+                headers_file: None,
+            });
+        }
+        if v.as_object().is_none() {
+            return Err(format!("{field_name}: expected string or object"));
+        }
+        let path = opt_str(v, "path").map(PathBuf::from);
+        let url = opt_str(v, "url").map(String::from);
+        let sha256 = opt_str(v, "sha256").map(String::from);
+        let compression = match opt_str(v, "compression") {
+            Some(c) => Compression::parse(c)?,
+            None => Compression::Auto,
+        };
+        let extract_member = opt_str(v, "extract_member").map(String::from);
+        let headers_file = opt_str(v, "headers_file").map(PathBuf::from);
+        Ok(ArtifactSpec {
+            path,
+            url,
+            sha256,
+            compression,
+            extract_member,
+            headers_file,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resources {
+    pub cpus: u32,
+    pub vm_vcpus: u32,
+    pub vm_memory_mib: u32,
+    pub cma_mib: u32,
+    pub fki_reserve_mib: u32,
+    pub xnu_ram_mib: u32,
+    pub boot_args: String,
+}
+
+impl Resources {
+    pub fn cma_kernel_arg(&self) -> String {
+        if self.cma_mib >= 2560 {
+            format!("cma={}M@4G", self.cma_mib)
+        } else {
+            format!("cma={}M", self.cma_mib)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageMode {
+    Overlay,
+    Direct,
+}
+
+impl StorageMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "overlay" => Ok(StorageMode::Overlay),
+            "direct" => Ok(StorageMode::Direct),
+            other => Err(format!("invalid storage.mode '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageConfig {
+    pub mode: StorageMode,
+    pub cache_mode: String,
+    pub extra_store_disk_gib: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetMode {
+    User,
+    Tap,
+}
+
+impl NetMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NetMode::User => "user",
+            NetMode::Tap => "tap",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "user" => Ok(NetMode::User),
+            "tap" => Ok(NetMode::Tap),
+            other => Err(format!("invalid networking.mode '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkConfig {
+    pub mode: NetMode,
+    pub ssh_bind: String,
+    pub ssh_port: u16,
+    pub tap_interface: String,
+    pub extra_host_forwards: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshConfig {
+    pub user: String,
+    pub host_alias: String,
+    pub target_address: Option<String>,
+    pub private_key_file: Option<PathBuf>,
+    pub auto_generate_key: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleMode {
+    Persistent,
+    Ephemeral,
+}
+
+impl LifecycleMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LifecycleMode::Persistent => "persistent",
+            LifecycleMode::Ephemeral => "ephemeral",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "persistent" => Ok(LifecycleMode::Persistent),
+            "ephemeral" => Ok(LifecycleMode::Ephemeral),
+            other => Err(format!("invalid lifecycle.mode '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreMode {
+    Auto,
+    Copy,
+    Ondemand,
+}
+
+impl RestoreMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(RestoreMode::Auto),
+            "copy" => Ok(RestoreMode::Copy),
+            "ondemand" => Ok(RestoreMode::Ondemand),
+            other => Err(format!("invalid restore_mode '{other}'")),
+        }
+    }
+
+    pub fn resolve(self) -> &'static str {
+        match self {
+            RestoreMode::Copy => "copy",
+            RestoreMode::Ondemand => "ondemand",
+            RestoreMode::Auto => {
+                if crate::sys::supports_unprivileged_userfaultfd() {
+                    "ondemand"
+                } else {
+                    "copy"
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleConfig {
+    pub mode: LifecycleMode,
+    pub idle_timeout_sec: u64,
+    pub boot_timeout_sec: u64,
+    pub internal_ssh_port: u16,
+    pub snapshot_enable: bool,
+    pub restore_mode: RestoreMode,
+    pub sync_clock_on_wake: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalBuilderConfig {
+    pub max_concurrent_vms: usize,
+    pub timeout_sec: u64,
+    pub restore_mode: RestoreMode,
+    pub snapshot_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPaths {
+    pub cloud_hypervisor: String,
+    pub passt: String,
+    pub unfsd: String,
+    pub qemu: String,
+    pub ssh: String,
+    pub ssh_keygen: String,
+    pub nix: String,
+    pub curl: String,
+    pub tar: String,
+    pub zstd: String,
+    pub xz: String,
+    pub gzip: String,
+    pub bzip2: String,
+    pub guest_kernel: PathBuf,
+    pub guest_base_initrd: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub version: u32,
+    pub mode: Mode,
+    pub backend: Backend,
+    pub state_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub control_socket: PathBuf,
+    pub console_log_file: PathBuf,
+    pub disk_image: ArtifactSpec,
+    pub kernel_collection: ArtifactSpec,
+    pub root_uuid: String,
+    pub resources: Resources,
+    pub storage: StorageConfig,
+    pub networking: NetworkConfig,
+    pub ssh: SshConfig,
+    pub lifecycle: LifecycleConfig,
+    pub external_builder: ExternalBuilderConfig,
+    pub tools: ToolPaths,
+}
+
+fn opt_str<'a>(v: &'a JsonValue, key: &str) -> Option<&'a str> {
+    match v.get(key) {
+        Some(JsonValue::String(s)) if !s.is_empty() => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+impl Config {
+    pub fn resolve_path(cli_override: Option<&Path>) -> PathBuf {
+        if let Some(p) = cli_override {
+            return p.to_path_buf();
+        }
+        if let Ok(env_p) = std::env::var("ORCHARD_CONFIG") {
+            if !env_p.is_empty() {
+                return PathBuf::from(env_p);
+            }
+        }
+        PathBuf::from(DEFAULT_CONFIG_PATH)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let root = json::parse(raw).map_err(|e| format!("failed to parse config JSON: {e}"))?;
+        if root.as_object().is_none() {
+            return Err("config root must be a JSON object".into());
+        }
+
+        let version = root.get_u32("version").unwrap_or(1);
+        if version != 1 {
+            return Err(format!("unsupported config version {version} (expected 1)"));
+        }
+
+        let mode = match opt_str(&root, "mode") {
+            Some(s) => Mode::parse(s)?,
+            None => Mode::SshNg,
+        };
+        let backend = match opt_str(&root, "backend") {
+            Some(s) => Backend::parse(s)?,
+            None => Backend::CloudHypervisor,
+        };
+
+        let state_dir = PathBuf::from(opt_str(&root, "state_dir").unwrap_or("/var/lib/nix-orchard"));
+        let runtime_dir = PathBuf::from(opt_str(&root, "runtime_dir").unwrap_or("/run/nix-orchard"));
+        let control_socket = match opt_str(&root, "control_socket") {
+            Some(s) => PathBuf::from(s),
+            None => runtime_dir.join("control.sock"),
+        };
+        let console_log_file = PathBuf::from(
+            opt_str(&root, "console_log_file").unwrap_or("/var/log/nix-orchard/console.log"),
+        );
+
+        let disk_image = root
+            .get("disk_image")
+            .ok_or_else(|| "missing required 'disk_image'".to_string())
+            .and_then(|v| ArtifactSpec::from_json(v, "disk_image"))?;
+        let kernel_collection = root
+            .get("kernel_collection")
+            .ok_or_else(|| "missing required 'kernel_collection'".to_string())
+            .and_then(|v| ArtifactSpec::from_json(v, "kernel_collection"))?;
+
+        let root_uuid = opt_str(&root, "root_uuid")
+            .unwrap_or("11111111-2222-3333-4444-555555555555")
+            .to_string();
+
+        let res = root.get("resources").unwrap_or(&JsonValue::Null);
+        let cpus = res.get_u32("cpus").unwrap_or(8);
+        let vm_vcpus = res.get_u32("vm_vcpus").unwrap_or(cpus + 2);
+        let xnu_ram_mib = res.get_u32("xnu_ram_mib").unwrap_or(8192);
+        let fki_reserve_mib = res.get_u32("fki_reserve_mib").unwrap_or(xnu_ram_mib + 512);
+        let cma_mib = res.get_u32("cma_mib").unwrap_or(fki_reserve_mib + 512);
+        let vm_memory_mib = res.get_u32("vm_memory_mib").unwrap_or(if cma_mib >= 2560 {
+            cma_mib + 3328
+        } else {
+            cma_mib + 2048
+        });
+        let default_boot_args = if mode == Mode::ExternalBuilder {
+            "amfi_get_out_of_my_way=1 cs_enforcement_disable=1 lp-sip0=2050"
+        } else {
+            "amfi_get_out_of_my_way=1 lp-sip0=2050"
+        };
+        let boot_args = opt_str(res, "boot_args").unwrap_or(default_boot_args).to_string();
+
+        let resources = Resources {
+            cpus,
+            vm_vcpus,
+            vm_memory_mib,
+            cma_mib,
+            fki_reserve_mib,
+            xnu_ram_mib,
+            boot_args,
+        };
+
+        let st = root.get("storage").unwrap_or(&JsonValue::Null);
+        let storage = StorageConfig {
+            mode: match opt_str(st, "mode") {
+                Some(s) => StorageMode::parse(s)?,
+                None => StorageMode::Overlay,
+            },
+            cache_mode: opt_str(st, "cache_mode").unwrap_or("writeback").to_string(),
+            extra_store_disk_gib: st.get_u64("extra_store_disk_gib").unwrap_or(0),
+        };
+
+        let net = root.get("networking").unwrap_or(&JsonValue::Null);
+        let extra_host_forwards = net
+            .get_array("extra_host_forwards")
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let networking = NetworkConfig {
+            mode: match opt_str(net, "mode") {
+                Some(s) => NetMode::parse(s)?,
+                None => NetMode::User,
+            },
+            ssh_bind: opt_str(net, "ssh_bind").unwrap_or("127.0.0.1").to_string(),
+            ssh_port: net.get_u16("ssh_port").unwrap_or(2222),
+            tap_interface: opt_str(net, "tap_interface").unwrap_or("tap-orchard").to_string(),
+            extra_host_forwards,
+        };
+
+        let ssh_v = root.get("ssh").unwrap_or(&JsonValue::Null);
+        let ssh = SshConfig {
+            user: opt_str(ssh_v, "user").unwrap_or("builder").to_string(),
+            host_alias: opt_str(ssh_v, "host_alias").unwrap_or("orchard").to_string(),
+            target_address: opt_str(ssh_v, "target_address").map(String::from),
+            private_key_file: opt_str(ssh_v, "private_key_file").map(PathBuf::from),
+            auto_generate_key: ssh_v.get_bool("auto_generate_key").unwrap_or(true),
+        };
+
+        let lc = root.get("lifecycle").unwrap_or(&JsonValue::Null);
+        let lifecycle = LifecycleConfig {
+            mode: match opt_str(lc, "mode") {
+                Some(s) => LifecycleMode::parse(s)?,
+                None => LifecycleMode::Persistent,
+            },
+            idle_timeout_sec: lc.get_u64("idle_timeout_sec").unwrap_or(180),
+            boot_timeout_sec: lc.get_u64("boot_timeout_sec").unwrap_or(90),
+            internal_ssh_port: lc.get_u16("internal_ssh_port").unwrap_or(12222),
+            snapshot_enable: lc.get_bool("snapshot_enable").unwrap_or(true),
+            restore_mode: match opt_str(lc, "restore_mode") {
+                Some(s) => RestoreMode::parse(s)?,
+                None => RestoreMode::Auto,
+            },
+            sync_clock_on_wake: lc.get_bool("sync_clock_on_wake").unwrap_or(true),
+        };
+
+        let eb = root.get("external_builder").unwrap_or(&JsonValue::Null);
+        let external_builder = ExternalBuilderConfig {
+            max_concurrent_vms: eb.get_usize("max_concurrent_vms").unwrap_or(2).max(1),
+            timeout_sec: eb.get_u64("timeout_sec").unwrap_or(3600),
+            restore_mode: match opt_str(eb, "restore_mode") {
+                Some(s) => RestoreMode::parse(s)?,
+                None => RestoreMode::Auto,
+            },
+            snapshot_dir: match opt_str(eb, "snapshot_dir") {
+                Some(s) => PathBuf::from(s),
+                None => state_dir.join("external-snapshot"),
+            },
+        };
+
+        let t = root.get("tools").unwrap_or(&JsonValue::Null);
+        let tools = ToolPaths {
+            cloud_hypervisor: opt_str(t, "cloud_hypervisor")
+                .unwrap_or("cloud-hypervisor")
+                .to_string(),
+            passt: opt_str(t, "passt").unwrap_or("passt").to_string(),
+            unfsd: opt_str(t, "unfsd").unwrap_or("unfsd").to_string(),
+            qemu: opt_str(t, "qemu").unwrap_or("qemu-system-aarch64").to_string(),
+            ssh: opt_str(t, "ssh").unwrap_or("ssh").to_string(),
+            ssh_keygen: opt_str(t, "ssh_keygen").unwrap_or("ssh-keygen").to_string(),
+            nix: opt_str(t, "nix").unwrap_or("nix").to_string(),
+            curl: opt_str(t, "curl").unwrap_or("curl").to_string(),
+            tar: opt_str(t, "tar").unwrap_or("tar").to_string(),
+            zstd: opt_str(t, "zstd").unwrap_or("zstd").to_string(),
+            xz: opt_str(t, "xz").unwrap_or("xz").to_string(),
+            gzip: opt_str(t, "gzip").unwrap_or("gzip").to_string(),
+            bzip2: opt_str(t, "bzip2").unwrap_or("bzip2").to_string(),
+            guest_kernel: PathBuf::from(opt_str(t, "guest_kernel").unwrap_or("")),
+            guest_base_initrd: PathBuf::from(opt_str(t, "guest_base_initrd").unwrap_or("")),
+        };
+
+        let cfg = Config {
+            version,
+            mode,
+            backend,
+            state_dir,
+            runtime_dir,
+            control_socket,
+            console_log_file,
+            disk_image,
+            kernel_collection,
+            root_uuid,
+            resources,
+            storage,
+            networking,
+            ssh,
+            lifecycle,
+            external_builder,
+            tools,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.disk_image.path.is_some() == self.disk_image.url.is_some() {
+            return Err("disk_image must set exactly one of 'path' or 'url'".into());
+        }
+        if self.kernel_collection.path.is_some() == self.kernel_collection.url.is_some() {
+            return Err("kernel_collection must set exactly one of 'path' or 'url'".into());
+        }
+        if self.resources.vm_vcpus <= self.resources.cpus {
+            return Err(format!(
+                "resources.vm_vcpus ({}) must be > resources.cpus ({})",
+                self.resources.vm_vcpus, self.resources.cpus
+            ));
+        }
+        if !(self.resources.vm_memory_mib > self.resources.cma_mib
+            && self.resources.cma_mib > self.resources.fki_reserve_mib
+            && self.resources.fki_reserve_mib > self.resources.xnu_ram_mib)
+        {
+            return Err(
+                "memory hierarchy must satisfy vm_memory_mib > cma_mib > fki_reserve_mib > xnu_ram_mib"
+                    .into(),
+            );
+        }
+        if self.resources.cma_mib >= 2560 && self.resources.vm_memory_mib < self.resources.cma_mib + 3072
+        {
+            return Err(format!(
+                "with cma_mib >= 2560 (@4G), vm_memory_mib ({}) must be >= cma_mib + 3072 ({})",
+                self.resources.vm_memory_mib,
+                self.resources.cma_mib + 3072
+            ));
+        }
+        if self.mode == Mode::ExternalBuilder && self.backend != Backend::CloudHypervisor {
+            return Err("mode 'external-builder' requires backend 'cloud-hypervisor'".into());
+        }
+        Ok(())
+    }
+
+    pub fn resolved_disk_path(&self) -> PathBuf {
+        if self.disk_image.needs_fetch() {
+            self.state_dir.join("base-disk.img")
+        } else {
+            self.disk_image
+                .path
+                .clone()
+                .unwrap_or_else(|| self.state_dir.join("base-disk.img"))
+        }
+    }
+
+    pub fn resolved_kc_path(&self) -> PathBuf {
+        if self.kernel_collection.needs_fetch() {
+            self.state_dir.join("kernel-collection.bin")
+        } else {
+            self.kernel_collection
+                .path
+                .clone()
+                .unwrap_or_else(|| self.state_dir.join("kernel-collection.bin"))
+        }
+    }
+
+    pub fn effective_ssh_key(&self) -> PathBuf {
+        self.ssh
+            .private_key_file
+            .clone()
+            .unwrap_or_else(|| self.state_dir.join("ssh").join("id_ed25519"))
+    }
+
+    pub fn ssh_snapshot_dir(&self) -> PathBuf {
+        self.state_dir.join("snapshot")
+    }
+
+    pub fn snapshot_dir(&self) -> PathBuf {
+        match self.mode {
+            Mode::ExternalBuilder => self.external_builder.snapshot_dir.clone(),
+            Mode::SshNg => self.ssh_snapshot_dir(),
+        }
+    }
+
+    pub fn initrd_cache_dir(&self) -> PathBuf {
+        self.state_dir.join("initrd-cache")
+    }
+
+    /// Deterministic snapshot fingerprint capturing base disk, KC, guest kernel,
+    /// base initrd, UUID, resource sizing, and boot args so snapshots auto-invalidate.
+    pub fn snapshot_fingerprint(&self) -> String {
+        let disk_sig = file_stat_sig(&self.resolved_disk_path());
+        let kc_sig = file_stat_sig(&self.resolved_kc_path());
+        let kern_sig = file_stat_sig(&self.tools.guest_kernel);
+        let initrd_sig = file_stat_sig(&self.tools.guest_base_initrd);
+        format!(
+            "v3|mode={}|disk={}|kc={}|kernel={}:{}|initrd={}:{}|uuid={}|vcpus={}|cpus={}|mem={}|cma={}|fki_r={}|xnu_r={}|net={}|store={}|args={}",
+            self.mode.as_str(),
+            disk_sig,
+            kc_sig,
+            self.tools.guest_kernel.display(),
+            kern_sig,
+            self.tools.guest_base_initrd.display(),
+            initrd_sig,
+            self.root_uuid,
+            self.resources.vm_vcpus,
+            self.resources.cpus,
+            self.resources.vm_memory_mib,
+            self.resources.cma_mib,
+            self.resources.fki_reserve_mib,
+            self.resources.xnu_ram_mib,
+            self.networking.mode.as_str(),
+            self.storage.extra_store_disk_gib,
+            self.resources.boot_args,
+        )
+    }
+}
+
+pub fn file_stat_sig(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(m) => format!("{}:{}", m.len(), m.mtime()),
+        Err(_) => "missing".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_external_builder_config() {
+        let json_cfg = r#"{
+          "version": 1,
+          "mode": "external-builder",
+          "backend": "cloud-hypervisor",
+          "state_dir": "/var/lib/nix-orchard",
+          "disk_image": "/var/lib/nix-orchard/macos-ext.img",
+          "kernel_collection": {"path": "/var/lib/nix-orchard/kc-free.bin"},
+          "root_uuid": "11111111-2222-3333-4444-555555555555",
+          "resources": {
+            "cpus": 4,
+            "vm_vcpus": 6,
+            "vm_memory_mib": 8192,
+            "cma_mib": 4608,
+            "fki_reserve_mib": 4096,
+            "xnu_ram_mib": 3584,
+            "boot_args": "amfi_get_out_of_my_way=1 cs_enforcement_disable=1 lp-sip0=2050"
+          },
+          "external_builder": {
+            "max_concurrent_vms": 3,
+            "timeout_sec": 1800,
+            "restore_mode": "auto"
+          },
+          "tools": {
+            "guest_kernel": "/nix/store/xxx-linux/Image",
+            "guest_base_initrd": "/nix/store/yyy-initrd/base-initrd.cpio.gz"
+          }
+        }"#;
+        let cfg = Config::from_json_str(json_cfg).unwrap();
+        assert_eq!(cfg.mode, Mode::ExternalBuilder);
+        assert_eq!(cfg.backend, Backend::CloudHypervisor);
+        assert_eq!(cfg.external_builder.max_concurrent_vms, 3);
+        assert_eq!(cfg.control_socket, PathBuf::from("/run/nix-orchard/control.sock"));
+        assert_eq!(cfg.resources.cma_kernel_arg(), "cma=4608M@4G");
+        assert_eq!(
+            cfg.resolved_disk_path(),
+            PathBuf::from("/var/lib/nix-orchard/macos-ext.img")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_memory_hierarchy() {
+        let bad = r#"{
+          "version": 1,
+          "disk_image": "/tmp/a.img",
+          "kernel_collection": "/tmp/kc.bin",
+          "resources": {
+            "cpus": 4,
+            "vm_vcpus": 6,
+            "vm_memory_mib": 4096,
+            "cma_mib": 4608,
+            "fki_reserve_mib": 4096,
+            "xnu_ram_mib": 3584
+          }
+        }"#;
+        assert!(Config::from_json_str(bad).is_err());
+    }
+}

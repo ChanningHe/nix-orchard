@@ -1,0 +1,63 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796739320,
+        "narHash": "sha256-/x8d4PRON8Hla+QqnVZEWD9ltn1/F8QF506et/fsdSc=",
+        "rev": "9215894a320ddc5c43b6bae70a5aee66b7fe061a",
+        "type": "tarball",
+        "url": "https://releases.nixos.org/nixpkgs/nixpkgs-27.05pre1138872.9215894a320d/nixexprs.tar.zst"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "xnulinux-nopac": "xnulinux-nopac"
+      }
+    },
+    "xnulinux": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796661464,
+        "narHash": "sha256-NPPhL6dM8u7lnPQnWWnaYX5iGObKYvPKC3rxytSinKQ=",
+        "ref": "refs/heads/main",
+        "rev": "1d2af515b3d83e4825bab9a597937136f882061e",
+        "revCount": 393,
+        "type": "git",
+        "url": "https://github.com/AFK-surf/xnulinux.git"
+      },
+      "original": {
+        "rev": "1d2af515b3d83e4825bab9a597937136f882061e",
+        "type": "git",
+        "url": "https://github.com/AFK-surf/xnulinux.git"
+      }
+    },
+    "xnulinux-nopac": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "xnulinux": "xnulinux"
+      },
+      "locked": {
+        "lastModified": 1796952394,
+        "narHash": "sha256-5dM5vZpPinB7ga/93VS4fju6YutOXH0nih3JzzwCnWA=",
+        "owner": "ChanningHe",
+        "repo": "xnulinux-nopac",
+        "rev": "0aba79d552dc312466080ffd765563367bd4575c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ChanningHe",
+        "repo": "xnulinux-nopac",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

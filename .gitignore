@@ -1,0 +1,20 @@
+# Nix outputs
+result
+result-*
+
+# Disk images, Apple firmware, keys & logs (NEVER commit!)
+*.img
+*.dmg
+*.ipsw
+*.tar
+*.tar.*
+*.raw
+*.bin
+*.qcow2
+*.log
+*.key
+*.pem
+id_*
+!id_*.pub.example
+work/
+images/
