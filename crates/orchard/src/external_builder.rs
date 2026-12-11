@@ -147,6 +147,13 @@ pub fn generate_run_script(req: &BuildRequest, xnu_cpus: u32) -> String {
         .or_insert_with(|| "1".to_string());
     env.entry("HOME".to_string())
         .or_insert_with(|| "/homeless-shelter".to_string());
+    // Response files cost each cc/ld call a mktemp and an rm fork+exec, which
+    // the guest pays at ~10 ms apiece (~9.5 s of a GNU hello build). The trade
+    // is a 1 MiB ARG_MAX on command lines; a derivation can opt back in.
+    for var in ["NIX_CC_USE_RESPONSE_FILE", "NIX_LD_USE_RESPONSE_FILE"] {
+        env.entry(var.to_string())
+            .or_insert_with(|| "0".to_string());
+    }
 
     let build_dir = if req.tmp_dir_in_sandbox.is_empty() {
         "/build"
@@ -1564,7 +1571,7 @@ mod tests {
           "system": "aarch64-darwin",
           "builder": "/nix/store/aaaa-bash/bin/bash",
           "args": ["-e", "builder's.sh"],
-          "env": {"out": "/nix/store/bbbb-out", "NIX_BUILD_CORES": "16"},
+          "env": {"out": "/nix/store/bbbb-out", "NIX_BUILD_CORES": "16", "NIX_LD_USE_RESPONSE_FILE": "1"},
           "inputPaths": ["/nix/store/aaaa-bash"],
           "outputs": {"out": "/nix/store/bbbb-out"},
           "storeDir": "/nix/store",
@@ -1578,6 +1585,8 @@ mod tests {
         assert!(script.contains("'NIX_BUILD_CORES=4'"));
         assert!(script.contains("'_NIX_TEST_NO_SANDBOX=1'"));
         assert!(script.contains("'OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES'"));
+        assert!(script.contains("'NIX_CC_USE_RESPONSE_FILE=0'"));
+        assert!(script.contains("'NIX_LD_USE_RESPONSE_FILE=1'"));
         assert!(script.contains("exec /usr/bin/env -i \\"));
         assert!(script.contains("'builder'\"'\"'s.sh'"));
     }
