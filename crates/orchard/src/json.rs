@@ -669,7 +669,7 @@ mod tests {
         assert_eq!(parse("0").unwrap(), JsonValue::Int(0));
         assert_eq!(parse("-42").unwrap(), JsonValue::Int(-42));
         assert_eq!(parse("9223372036854775807").unwrap(), JsonValue::Int(i64::MAX));
-        assert_eq!(parse("3.14").unwrap().as_f64(), Some(3.14));
+        assert_eq!(parse("2.5").unwrap().as_f64(), Some(2.5));
         assert_eq!(parse("1e3").unwrap().as_f64(), Some(1000.0));
         assert_eq!(parse("-2.5E-2").unwrap().as_f64(), Some(-0.025));
     }

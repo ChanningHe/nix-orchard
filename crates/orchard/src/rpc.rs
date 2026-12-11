@@ -112,7 +112,7 @@ pub fn rpc_call(
                 "timed out waiting for daemon reply",
             )));
         }
-        let slice_ms = rem.as_millis().min(200).max(1) as c_int;
+        let slice_ms = rem.as_millis().clamp(1, 200) as c_int;
         match sys::poll_readable(fd, slice_ms) {
             Ok(true) => break,
             Ok(false) => continue,

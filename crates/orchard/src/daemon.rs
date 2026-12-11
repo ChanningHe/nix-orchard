@@ -1104,10 +1104,8 @@ impl DaemonState {
 fn wipe_ephemeral_overlays(cfg: &Config) {
     for name in ["disk-overlay.raw", "disk-overlay.qcow2"] {
         let p = cfg.state_dir.join(name);
-        if p.exists() {
-            if fs::remove_file(&p).is_ok() {
-                eprintln!("orchard(daemon): removed ephemeral overlay {}", p.display());
-            }
+        if p.exists() && fs::remove_file(&p).is_ok() {
+            eprintln!("orchard(daemon): removed ephemeral overlay {}", p.display());
         }
     }
 }
@@ -1753,24 +1751,25 @@ fn spawn_bootstrap_thread(state: Arc<DaemonState>) {
                         }
                     }
                 }
-                Mode::SshNg if state.cfg.lifecycle.mode == LifecycleMode::Ephemeral => {
-                    if !state.ssh_snapshot_ready() {
-                        if let Some(_snap_busy) =
-                            SnapshotBusyGuard::try_acquire(&state.snapshot_in_progress)
-                        {
-                            state.set_provision(
-                                "warming_snapshot",
-                                "capturing initial Cloud Hypervisor warm snapshot",
-                            );
-                            match state.send_ssh_capture_snapshot() {
-                                Ok(_) => {
-                                    eprintln!("orchard(daemon): auto-warmed ssh-ng snapshot");
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "orchard(daemon): warning: initial warm snapshot capture failed ({e}); wakes will use cold boot"
-                                    );
-                                }
+                Mode::SshNg
+                    if state.cfg.lifecycle.mode == LifecycleMode::Ephemeral
+                        && !state.ssh_snapshot_ready() =>
+                {
+                    if let Some(_snap_busy) =
+                        SnapshotBusyGuard::try_acquire(&state.snapshot_in_progress)
+                    {
+                        state.set_provision(
+                            "warming_snapshot",
+                            "capturing initial Cloud Hypervisor warm snapshot",
+                        );
+                        match state.send_ssh_capture_snapshot() {
+                            Ok(_) => {
+                                eprintln!("orchard(daemon): auto-warmed ssh-ng snapshot");
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "orchard(daemon): warning: initial warm snapshot capture failed ({e}); wakes will use cold boot"
+                                );
                             }
                         }
                     }

@@ -544,12 +544,11 @@ fn wait_for_guest_ping(
                 Err(_) => {}
             }
         }
-        if !try_framed {
-            if legacy_ctl_exchange(ctrl_port, "PING", Duration::from_secs(1)).as_deref()
+        if !try_framed
+            && legacy_ctl_exchange(ctrl_port, "PING", Duration::from_secs(1)).as_deref()
                 == Some("PONG")
-            {
-                return Ok(false);
-            }
+        {
+            return Ok(false);
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -1355,7 +1354,7 @@ where
             let u = vmm::start_unfsd(
                 &cfg.tools.unfsd,
                 &exports_file,
-                &[real_ws.clone()],
+                std::slice::from_ref(&real_ws),
                 w_nfs,
                 w_mnt,
                 debug,
