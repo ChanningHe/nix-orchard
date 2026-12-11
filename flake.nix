@@ -59,6 +59,8 @@
 
       guestTools = import ./guest-tools { inherit pkgs; };
 
+      unfs3Pkg = import ./unfs3 { inherit pkgs; };
+
       provisionInitrd = import ./image/mk-provision-initrd.nix {
         inherit pkgs guestKernel guestTools;
         rewriteMachoTree = xnulinux-nopac.packages.${system}.rewrite-macho-tree;
@@ -128,6 +130,11 @@
       };
 
       checks.${system} = {
+        unfs3-owner-write = import ./unfs3/owner-write-check.nix {
+          inherit pkgs;
+          unfs3 = unfs3Pkg;
+        };
+
         # Verify minimal 2-line zero-config external-builder auto-provisioning
         module-eval-zero-config = evalCheck "zero-config" {
           enable = true;
@@ -494,7 +501,7 @@
           xnulinux-nopac.packages.${system}.rewrite-macho-tree
           cloud-hypervisor
           passt
-          unfs3
+          unfs3Pkg
           qemu_kvm
           openssh
           gptfdisk

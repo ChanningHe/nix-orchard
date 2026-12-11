@@ -10,6 +10,7 @@ let
 
   orchardPkg = import ../crates/orchard { inherit pkgs; };
   guestTools = import ../guest-tools { inherit pkgs; };
+  unfs3Pkg = import ../unfs3 { inherit pkgs; };
   guestBaseInitrd = import ../image/mk-guest-initrd.nix {
     inherit pkgs guestKernel kmods;
   };
@@ -171,7 +172,7 @@ let
         if cfg.backend == "cloud-hypervisor" then "${pkgs.passt}/bin/passt"
         else "passt";
       unfsd =
-        if cfg.mode == "external-builder" then "${pkgs.unfs3}/bin/unfsd"
+        if cfg.mode == "external-builder" then "${unfs3Pkg}/bin/unfsd"
         else "unfsd";
       qemu =
         if cfg.backend == "qemu" then "${pkgs.qemu_kvm}/bin/qemu-system-aarch64"
