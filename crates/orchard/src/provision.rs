@@ -2,6 +2,8 @@
 //! - Reads matching Apple IPSW URL from `apple-kc-kit`'s `kit.json` (or explicit override)
 //! - Downloads only the ~356 MiB `RestoreRamDisk` via `ipsw extract --remote --dmg rdisk`
 //! - Unwraps the 27-byte ASN.1 DER `IM4P` header in pure Rust (streaming)
+//! - Caches the `VirtualMac2,1` SystemOS cryptex (`.aea` + FCS `.pem`) from the same IPSW and
+//!   decrypts it per provision run; the helper VM installs its dyld shared cache
 //! - Converts APFS -> Journaled HFS+ + optional non-PAC rewrite + Darwin guest tools
 //!   inside a ~5s unprivileged Cloud Hypervisor helper VM (zero QEMU, zero host root/FUSE)
 
@@ -15,11 +17,20 @@ use crate::sys::{self, FileLock};
 use crate::vmm::ManagedChild;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// The KernelCollection is built for `vma2`, so the dyld shared cache must come
+/// from the matching virtual-Mac SystemOS cryptex of the same IPSW.
+const SYSTEMOS_DEVICE: &str = "VirtualMac2,1";
+const MIB: u64 = 1024 * 1024;
+/// Decrypted SystemOS DMG (~2.7 GiB) plus the unwrapped RestoreRamDisk (~0.4 GiB).
+const PROVISION_HEADROOM_BYTES: u64 = 3 * 1024 * MIB;
+/// Encrypted SystemOS cryptex download (2.3 GiB measured for 26B123), rounded up.
+const SYSTEMOS_AEA_DOWNLOAD_BYTES: u64 = 2356 * MIB;
 
 #[derive(Debug, Clone)]
 enum IpswSource {
@@ -241,7 +252,7 @@ pub fn unwrap_im4p_to_file(src: &Path, dst: &Path) -> Result<u64, String> {
     Ok(payload_len)
 }
 
-fn find_extracted_dmg(dir: &Path) -> Result<PathBuf, String> {
+fn find_largest_file(dir: &Path, suffix: &str) -> Result<PathBuf, String> {
     let mut best: Option<(u64, PathBuf)> = None;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -258,7 +269,7 @@ fn find_extracted_dmg(dir: &Path) -> Result<PathBuf, String> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if name.ends_with(".dmg") {
+            if name.ends_with(suffix) {
                 let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                 if best.as_ref().map(|(b, _)| sz > *b).unwrap_or(true) {
                     best = Some((sz, p));
@@ -266,8 +277,12 @@ fn find_extracted_dmg(dir: &Path) -> Result<PathBuf, String> {
             }
         }
     }
-    best.map(|(_, p)| p)
-        .ok_or_else(|| format!("ipsw extract did not produce any .dmg in {}", dir.display()))
+    best.map(|(_, p)| p).ok_or_else(|| {
+        format!(
+            "ipsw did not produce any '*{suffix}' file in {}",
+            dir.display()
+        )
+    })
 }
 
 fn ensure_ramdisk_cached(
@@ -346,7 +361,7 @@ fn ensure_ramdisk_cached(
         return Err(format!("ipsw extract --dmg rdisk failed with {status}"));
     }
 
-    let dmg = find_extracted_dmg(&extract_tmp)?;
+    let dmg = find_largest_file(&extract_tmp, ".dmg")?;
     fetch::verify_sha256(&dmg, cfg.provisioning.ramdisk_sha256.as_deref())?;
 
     let tmp_cached = cache_dir.join(format!("ramdisk-{key_hash}.dmg.tmp.{}", sys::current_pid()));
@@ -363,6 +378,243 @@ fn ensure_ramdisk_cached(
     Ok(cached_dmg)
 }
 
+/// The IPSW that carries the SystemOS cryptex: the RestoreRamDisk's own IPSW, or,
+/// for a bare local ramdisk, the URL override / kit.json IPSW.
+fn resolve_systemos_source(cfg: &Config, rdisk_source: &IpswSource) -> Result<IpswSource, String> {
+    match rdisk_source {
+        IpswSource::LocalRamdisk(_) => cfg
+            .provisioning
+            .ipsw_url
+            .clone()
+            .or_else(|| read_ipsw_from_kit_json(cfg))
+            .map(IpswSource::RemoteIpsw)
+            .ok_or_else(|| {
+                "provisioning.ipswPath is a bare RestoreRamDisk; the SystemOS cryptex needs an IPSW (kit.json or provisioning.ipswUrl)"
+                    .into()
+            }),
+        other => Ok(other.clone()),
+    }
+}
+
+/// Build id from Apple's `<Product>_<version>_<build>_Restore.ipsw` naming, or a
+/// fingerprint hash when the name does not follow it.
+fn ipsw_build_id(source: &IpswSource) -> String {
+    let name = match source {
+        IpswSource::RemoteIpsw(url) => {
+            let path = url.split(['?', '#']).next().unwrap_or("");
+            path.rsplit('/').next().unwrap_or("").to_string()
+        }
+        IpswSource::LocalIpsw(p) | IpswSource::LocalRamdisk(p) => p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
+    name.strip_suffix("_Restore.ipsw")
+        .and_then(|stem| stem.rsplit_once('_'))
+        .map(|(_, build)| build)
+        .filter(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(String::from)
+        .unwrap_or_else(|| fetch::sha256_hex(source.fingerprint_key().as_bytes())[..16].to_string())
+}
+
+/// Run `ipsw extract <args> --device VirtualMac2,1` into a scratch directory next
+/// to `dest` and atomically rename the largest `*suffix` output onto `dest`.
+fn extract_ipsw_member(
+    ipsw: &str,
+    source: &IpswSource,
+    args: &[&str],
+    suffix: &str,
+    mode: u32,
+    dest: &Path,
+) -> Result<(), String> {
+    let dest_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let scratch = dest.with_file_name(format!(".{dest_name}.extract.{}", sys::current_pid()));
+    storage::make_writable_and_remove_all(&scratch);
+    fs::create_dir_all(&scratch)
+        .map_err(|e| format!("failed to create {}: {e}", scratch.display()))?;
+    let _guard = TempDirGuard(scratch.clone());
+    // ipsw writes the FCS private key 0644; keep it unreachable until chmod.
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed to chmod {}: {e}", scratch.display()))?;
+
+    let mut cmd = Command::new(ipsw);
+    cmd.arg("extract")
+        .args(args)
+        .args(["--device", SYSTEMOS_DEVICE, "--no-color", "-o"])
+        .arg(&scratch);
+    match source {
+        IpswSource::RemoteIpsw(url) => cmd.arg("--remote").arg(url),
+        IpswSource::LocalIpsw(path) => cmd.arg(path),
+        IpswSource::LocalRamdisk(path) => {
+            return Err(format!(
+                "cannot extract SystemOS from bare ramdisk {}",
+                path.display()
+            ))
+        }
+    };
+    cmd.stdin(Stdio::null());
+    sys::configure_child_isolation(&mut cmd, false);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run {ipsw}: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "ipsw extract {} failed with {status}",
+            args.join(" ")
+        ));
+    }
+
+    let out = find_largest_file(&scratch, suffix)?;
+    fs::set_permissions(&out, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("failed to chmod {}: {e}", out.display()))?;
+    fs::rename(&out, dest).map_err(|e| format!("failed to commit {}: {e}", dest.display()))
+}
+
+fn systemos_cache_paths(source: &IpswSource, cache_dir: &Path) -> (PathBuf, PathBuf) {
+    let build = ipsw_build_id(source);
+    (
+        cache_dir.join(format!("systemos-{build}.dmg.aea")),
+        cache_dir.join(format!("systemos-{build}.pem")),
+    )
+}
+
+/// Ensure `cache_dir/systemos-<build>.dmg.aea` and its FCS key `.pem` exist.
+/// Both are kept across runs so a provision-initrd change does not re-download 2.3 GiB;
+/// `force` (`orchard fetch --force`) refetches them.
+fn ensure_systemos_cached(
+    ipsw: &str,
+    source: &IpswSource,
+    cache_dir: &Path,
+    force: bool,
+    progress: &mut dyn FnMut(&str, &str),
+) -> Result<(PathBuf, PathBuf), String> {
+    fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("failed to create {}: {e}", cache_dir.display()))?;
+    let (aea, pem) = systemos_cache_paths(source, cache_dir);
+
+    if !force && aea.is_file() {
+        eprintln!(
+            "orchard(provision): using cached SystemOS cryptex {}",
+            aea.display()
+        );
+    } else {
+        progress(
+            "downloading_systemos",
+            "downloading macOS SystemOS cryptex (~2.3 GiB) for the dyld shared cache",
+        );
+        eprintln!(
+            "orchard(provision): extracting SystemOS cryptex ({SYSTEMOS_DEVICE}) -> {}",
+            aea.display()
+        );
+        extract_ipsw_member(ipsw, source, &["--dmg", "sys"], ".aea", 0o644, &aea)?;
+    }
+    if force || !pem.is_file() {
+        eprintln!(
+            "orchard(provision): fetching SystemOS AEA key -> {}",
+            pem.display()
+        );
+        extract_ipsw_member(ipsw, source, &["--fcs-key"], ".pem", 0o600, &pem)?;
+    }
+    Ok((aea, pem))
+}
+
+fn check_apfs_container(path: &Path) -> Result<(), String> {
+    let mut head = [0u8; 36];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if &head[32..36] != b"NXSB" {
+        return Err(format!(
+            "{} is not a raw APFS container (no NXSB at offset 32)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Decrypted SystemOS DMG; its scratch directory is removed on drop, so the
+/// 2.7 GiB plaintext never outlives the provision run on any path.
+struct DecryptedDmg {
+    path: PathBuf,
+    _dir: TempDirGuard,
+}
+
+fn decrypt_systemos_dmg(
+    ipsw: &str,
+    aea: &Path,
+    pem: &Path,
+    out_dir: &Path,
+) -> Result<DecryptedDmg, String> {
+    storage::make_writable_and_remove_all(out_dir);
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+    let dir = TempDirGuard(out_dir.to_path_buf());
+
+    let mut cmd = Command::new(ipsw);
+    cmd.args(["fw", "aea", "--no-color", "-p"])
+        .arg(pem)
+        .arg("-o")
+        .arg(out_dir)
+        .arg(aea)
+        .stdin(Stdio::null());
+    sys::configure_child_isolation(&mut cmd, false);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run {ipsw}: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "ipsw fw aea failed to decrypt {} with {status}",
+            aea.display()
+        ));
+    }
+    let path = find_largest_file(out_dir, "")?;
+    check_apfs_container(&path)?;
+    Ok(DecryptedDmg { path, _dir: dir })
+}
+
+/// MiB missing on the state filesystem for one provision run, per the peak
+/// `new image + 3 GiB scratch + existing image + pending download` estimate.
+fn space_shortfall_mib(
+    available: u64,
+    image_size_mib: u64,
+    existing_image_bytes: u64,
+    download_bytes: u64,
+) -> Option<u64> {
+    let needed = image_size_mib
+        .saturating_mul(MIB)
+        .saturating_add(PROVISION_HEADROOM_BYTES)
+        .saturating_add(existing_image_bytes)
+        .saturating_add(download_bytes);
+    (needed > available).then(|| (needed - available).div_ceil(MIB))
+}
+
+fn preflight_host_space(cfg: &Config, dest_img: &Path, download_bytes: u64) -> Result<(), String> {
+    let available = sys::available_bytes(&cfg.state_dir)
+        .map_err(|e| format!("statvfs {} failed: {e}", cfg.state_dir.display()))?;
+    let existing = fs::metadata(dest_img)
+        .map(|m| m.blocks() * 512)
+        .unwrap_or(0);
+    match space_shortfall_mib(
+        available,
+        cfg.provisioning.image_size_mib,
+        existing,
+        download_bytes,
+    ) {
+        None => Ok(()),
+        Some(missing) => Err(format!(
+            "not enough space on {} to provision: {missing} MiB short ({} MiB free; need image {} MiB + 3072 MiB scratch + existing image {} MiB + SystemOS download {} MiB)",
+            cfg.state_dir.display(),
+            available / MIB,
+            cfg.provisioning.image_size_mib,
+            existing.div_ceil(MIB),
+            download_bytes / MIB
+        )),
+    }
+}
+
 fn generate_random_uuid() -> Result<String, String> {
     let raw = fs::read_to_string("/proc/sys/kernel/random/uuid")
         .map_err(|e| format!("failed to read /proc/sys/kernel/random/uuid: {e}"))?;
@@ -376,6 +628,7 @@ fn generate_random_uuid() -> Result<String, String> {
 fn build_hfs_image_via_ch(
     cfg: &Config,
     ramdisk_dmg: &Path,
+    systemos: (&Path, &Path),
     dest_img: &Path,
     nopac: bool,
 ) -> Result<String, String> {
@@ -405,6 +658,21 @@ fn build_hfs_image_via_ch(
     eprintln!(
         "orchard(provision): unwrapped APFS ramdisk ({} MiB)",
         raw_bytes / (1024 * 1024)
+    );
+
+    let (systemos_aea, systemos_pem) = systemos;
+    let systemos_dmg = decrypt_systemos_dmg(
+        &cfg.tools.ipsw,
+        systemos_aea,
+        systemos_pem,
+        &work_dir.join("systemos"),
+    )?;
+    eprintln!(
+        "orchard(provision): decrypted SystemOS cryptex ({} MiB)",
+        fs::metadata(&systemos_dmg.path)
+            .map(|m| m.len())
+            .unwrap_or(0)
+            / MIB
     );
 
     let root_uuid = match &cfg.root_uuid {
@@ -458,6 +726,10 @@ fn build_hfs_image_via_ch(
     );
     let disk_ro = format!("path={},image_type=raw,readonly=on", rdsk_raw.display());
     let disk_rw = format!("path={},image_type=raw,sparse=on", tmp_img.display());
+    let disk_systemos = format!(
+        "path={},image_type=raw,readonly=on",
+        systemos_dmg.path.display()
+    );
 
     let mut ch_cmd = Command::new(&cfg.tools.cloud_hypervisor);
     ch_cmd
@@ -468,7 +740,14 @@ fn build_hfs_image_via_ch(
         .args(["--cmdline", &cmdline])
         .args(["--cpus", "boot=4,nested=off,core_scheduling=off"])
         .args(["--memory", "size=1024M"])
-        .args(["--disk", &disk_ro, "--disk", &disk_rw])
+        .args([
+            "--disk",
+            &disk_ro,
+            "--disk",
+            &disk_rw,
+            "--disk",
+            &disk_systemos,
+        ])
         .args(["--serial", &format!("file={}", prov_log.display())])
         .args(["--console", "off"])
         .stdin(Stdio::null())
@@ -499,6 +778,7 @@ fn build_hfs_image_via_ch(
             Err(e) => return Err(format!("failed waiting on provision VM: {e}")),
         }
     }
+    drop(systemos_dmg);
 
     let log_txt = fs::read_to_string(&prov_log).unwrap_or_default();
     if !log_txt.contains("=== ORCHARD PROVISION OK ===") {
@@ -557,7 +837,7 @@ pub fn provision_disk_image(
     );
     let meta_path = PathBuf::from(format!("{}.provision-meta", dest_img.display()));
     let expected_meta = format!(
-        "v1|src={}|initrd={}|size_mib={}|nopac={}|uuid={}",
+        "v2|src={}|initrd={}|size_mib={}|nopac={}|uuid={}",
         source.fingerprint_key(),
         initrd_sig,
         cfg.provisioning.image_size_mib,
@@ -578,12 +858,41 @@ pub fn provision_disk_image(
         }
     }
 
+    let systemos_source = resolve_systemos_source(cfg, &source)?;
+    let cache_dir = cfg.state_dir.join("cache");
+    let (cached_aea, _) = systemos_cache_paths(&systemos_source, &cache_dir);
+    let download_bytes = if force || !cached_aea.is_file() {
+        SYSTEMOS_AEA_DOWNLOAD_BYTES
+    } else {
+        0
+    };
+    preflight_host_space(cfg, &dest_img, download_bytes)?;
+    if let Err(e) = sys::probe_reflink(&cfg.state_dir) {
+        eprintln!(
+            "orchard(provision): WARN: FICLONE reflink unavailable on {} ({e}); every external build will sparse-copy the ~7 GiB base disk",
+            cfg.state_dir.display()
+        );
+    }
+
     let ramdisk_dmg = ensure_ramdisk_cached(cfg, &source, force, progress)?;
+    let (systemos_aea, systemos_pem) = ensure_systemos_cached(
+        &cfg.tools.ipsw,
+        &systemos_source,
+        &cache_dir,
+        force,
+        progress,
+    )?;
     progress(
         "building_image",
         "building thin macOS HFS+ image via Cloud Hypervisor",
     );
-    build_hfs_image_via_ch(cfg, &ramdisk_dmg, &dest_img, nopac)?;
+    build_hfs_image_via_ch(
+        cfg,
+        &ramdisk_dmg,
+        (&systemos_aea, &systemos_pem),
+        &dest_img,
+        nopac,
+    )?;
     let _ = fs::write(&meta_path, &expected_meta);
     let _ = fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o644));
     Ok(dest_img)
@@ -741,5 +1050,146 @@ mod tests {
         assert_eq!(fs::read(&dst_raw).unwrap(), apfs);
 
         storage::make_writable_and_remove_all(&dir);
+    }
+
+    fn write_fake_ipsw(dir: &Path, body: &str) -> String {
+        let script = dir.join("fake-ipsw.sh");
+        let text = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             out=\"\"; kind=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -o) out=\"$2\"; shift 2; continue;;\n\
+                 --fcs-key) kind=pem;;\n\
+                 --dmg) kind=aea;;\n\
+               esac\n\
+               shift\n\
+             done\n\
+             {body}\n",
+            dir.join("ipsw.argv").display()
+        );
+        fs::write(&script, text).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script.to_string_lossy().into_owned()
+    }
+
+    const FAKE_EXTRACT: &str = "d=\"$out/27.2__VirtualMac2,1\"; mkdir -p \"$d\"\n\
+        if [ \"$kind\" = aea ]; then printf aea > \"$d/090-1.dmg.aea\"; else printf pem > \"$d/090-1.dmg.aea.pem\"; fi";
+
+    #[test]
+    fn systemos_cryptex_and_key_are_fetched_for_virtualmac_once() {
+        let dir = tmp_dir("sysos-cache");
+        let cache = dir.join("cache");
+        let source = IpswSource::RemoteIpsw(
+            "https://updates.cdn-apple.com/x/UniversalMac_27.2_26B123_Restore.ipsw".into(),
+        );
+        let ipsw = write_fake_ipsw(&dir, FAKE_EXTRACT);
+
+        let (aea, pem) =
+            ensure_systemos_cached(&ipsw, &source, &cache, false, &mut |_, _| {}).unwrap();
+        assert_eq!(aea, cache.join("systemos-26B123.dmg.aea"));
+        assert_eq!(pem, cache.join("systemos-26B123.pem"));
+        assert_eq!(fs::read(&aea).unwrap(), b"aea");
+        assert_eq!(fs::read(&pem).unwrap(), b"pem");
+        assert_eq!(fs::metadata(&pem).unwrap().permissions().mode() & 0o077, 0);
+        let argv = fs::read_to_string(dir.join("ipsw.argv")).unwrap();
+        assert_eq!(argv.lines().count(), 2);
+        assert!(argv.lines().all(|l| l.contains("--device VirtualMac2,1")));
+
+        let failing = write_fake_ipsw(&dir, "exit 1");
+        let again =
+            ensure_systemos_cached(&failing, &source, &cache, false, &mut |_, _| {}).unwrap();
+        assert_eq!(again, (aea, pem));
+        assert_eq!(
+            fs::read_to_string(dir.join("ipsw.argv"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+
+        storage::make_writable_and_remove_all(&dir);
+    }
+
+    #[test]
+    fn failed_systemos_download_leaves_nothing_in_cache() {
+        let dir = tmp_dir("sysos-fail");
+        let cache = dir.join("cache");
+        let source = IpswSource::RemoteIpsw(
+            "https://updates.cdn-apple.com/x/UniversalMac_27.2_26B123_Restore.ipsw".into(),
+        );
+        let ipsw = write_fake_ipsw(&dir, &format!("{FAKE_EXTRACT}\nexit 1"));
+
+        assert!(ensure_systemos_cached(&ipsw, &source, &cache, false, &mut |_, _| {}).is_err());
+        let leftovers: Vec<_> = fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+
+        storage::make_writable_and_remove_all(&dir);
+    }
+
+    #[test]
+    fn decrypted_systemos_dmg_is_apfs_checked_and_deleted_on_drop() {
+        let dir = tmp_dir("sysos-decrypt");
+        let ipsw = write_fake_ipsw(&dir, "printf '%032dNXSB' 0 > \"$out/systemos-26B123.dmg\"");
+        let out_dir = dir.join("work").join("systemos");
+
+        let dmg =
+            decrypt_systemos_dmg(&ipsw, &dir.join("a.aea"), &dir.join("k.pem"), &out_dir).unwrap();
+        assert!(dmg.path.starts_with(&out_dir));
+        assert_eq!(&fs::read(&dmg.path).unwrap()[32..36], b"NXSB");
+        drop(dmg);
+        assert!(!out_dir.exists());
+
+        storage::make_writable_and_remove_all(&dir);
+    }
+
+    #[test]
+    fn decrypted_systemos_without_nxsb_is_rejected_and_deleted() {
+        let dir = tmp_dir("sysos-bad");
+        let ipsw = write_fake_ipsw(&dir, "printf '%036d' 0 > \"$out/systemos-26B123.dmg\"");
+        let out_dir = dir.join("work").join("systemos");
+
+        assert!(
+            decrypt_systemos_dmg(&ipsw, &dir.join("a.aea"), &dir.join("k.pem"), &out_dir).is_err()
+        );
+        assert!(dir.join("ipsw.argv").is_file(), "ipsw must have run");
+        assert!(!out_dir.exists());
+
+        storage::make_writable_and_remove_all(&dir);
+    }
+
+    #[test]
+    fn space_shortfall_counts_image_scratch_existing_image_and_download() {
+        const GIB: u64 = 1024 * MIB;
+        // need = 10 GiB image + 3 GiB scratch + 1 GiB existing = 14 GiB
+        assert_eq!(space_shortfall_mib(14 * GIB, 10240, GIB, 0), None);
+        assert_eq!(space_shortfall_mib(13 * GIB, 10240, GIB, 0), Some(1024));
+        assert_eq!(space_shortfall_mib(14 * GIB - 1, 10240, GIB, 0), Some(1));
+        assert_eq!(space_shortfall_mib(13 * GIB, 10240, 0, 0), None);
+        // uncached cryptex: the 2.3 GiB .aea lands before the VM runs
+        assert_eq!(
+            space_shortfall_mib(14 * GIB, 10240, GIB, SYSTEMOS_AEA_DOWNLOAD_BYTES),
+            Some(2356)
+        );
+    }
+
+    #[test]
+    fn ipsw_build_id_comes_from_restore_filename_or_safe_hash() {
+        let kit = IpswSource::RemoteIpsw(
+            "https://updates.cdn-apple.com/2026FallFCS/c9/UniversalMac_27.2_26B123_Restore.ipsw?x=1".into(),
+        );
+        assert_eq!(ipsw_build_id(&kit), "26B123");
+        let local =
+            IpswSource::LocalIpsw(PathBuf::from("/srv/UniversalMac_26.1_25B78_Restore.ipsw"));
+        assert_eq!(ipsw_build_id(&local), "25B78");
+        let odd = IpswSource::RemoteIpsw("https://mirror.example/Mac_27.2_.._Restore.ipsw".into());
+        let id = ipsw_build_id(&odd);
+        assert_eq!(id.len(), 16);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

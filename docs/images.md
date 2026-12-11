@@ -23,7 +23,7 @@ services.nix-orchard = {
 };
 ```
 
-You can also override `provisioning.ipswUrl`, `provisioning.ramdiskSha256`, `provisioning.imageSizeMiB` (default `1536`), or `provisioning.nopac` (`"auto"` | `"always"` | `"never"`).
+You can also override `provisioning.ipswUrl`, `provisioning.ramdiskSha256`, `provisioning.imageSizeMiB` (default `10240`), or `provisioning.nopac` (`"auto"` | `"always"` | `"never"`).
 
 ## Manual Thin Image (`external-builder`)
 

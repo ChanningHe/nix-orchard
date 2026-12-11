@@ -43,7 +43,7 @@ Used when `mode = "external-builder"` and `diskImage = null`:
 | `provisioning.ipswUrl` | string \| null | `null` | Override the Apple IPSW URL (defaults to the version-matched `"ipsw"` URL in `apple-kc-kit`'s `kit.json`) |
 | `provisioning.ipswPath` | string \| null | `null` | Local `.ipsw` or extracted `RestoreRamDisk` `.dmg`/`.raw` file for offline provisioning |
 | `provisioning.ramdiskSha256` | string \| null | `null` | Optional SHA-256 checksum (hex or Nix SRI) verified on the extracted `RestoreRamDisk` |
-| `provisioning.imageSizeMiB` | positive int | `1536` | Size (MiB) of the auto-provisioned thin HFS+ disk image |
+| `provisioning.imageSizeMiB` | positive int | `10240` | Size (MiB) of the auto-provisioned thin HFS+ disk image |
 | `provisioning.nopac` | `"auto"` \| `"always"` \| `"never"` | `"auto"` | Whether to run `rewrite-macho-tree` (`"auto"` checks `/proc/cpuinfo` for `paca`) |
 
 ## `external-builder` Options (`mode = "external-builder"`)

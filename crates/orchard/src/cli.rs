@@ -422,7 +422,7 @@ fn cmd_doctor(cfg: &Config, as_json: bool) -> i32 {
     });
 
     // 3. Reflink (ZFS/Btrfs/XFS FICLONE) test on state_dir
-    let reflink_check = test_reflink_in_dir(&cfg.state_dir);
+    let reflink_check = sys::probe_reflink(&cfg.state_dir);
     checks.push(match reflink_check {
         Ok(()) => CheckResult {
             name: "reflink",
@@ -433,7 +433,7 @@ fn cmd_doctor(cfg: &Config, as_json: bool) -> i32 {
             name: "reflink",
             status: "warn",
             detail: format!(
-                "FICLONE unavailable on {} ({e}); will use sparse copy/qcow2 fallback",
+                "FICLONE unavailable on {} ({e}); every external build will sparse-copy the ~7 GiB base disk (dyld shared cache) instead of cloning it",
                 cfg.state_dir.display()
             ),
         },
@@ -707,27 +707,6 @@ fn cmd_doctor(cfg: &Config, as_json: bool) -> i32 {
     }
 
     if has_failure { 1 } else { 0 }
-}
-
-fn test_reflink_in_dir(dir: &Path) -> io::Result<()> {
-    let target_dir = if dir.is_dir() {
-        dir.to_path_buf()
-    } else if let Some(parent) = dir.parent().filter(|p| p.is_dir()) {
-        parent.to_path_buf()
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "directory does not exist",
-        ));
-    };
-    let pid = sys::current_pid();
-    let src = target_dir.join(format!(".orchard-reflink-src.{pid}"));
-    let dst = target_dir.join(format!(".orchard-reflink-dst.{pid}"));
-    fs::write(&src, &[0xABu8; 4096])?;
-    let res = sys::reflink_file(&src, &dst);
-    let _ = fs::remove_file(&src);
-    let _ = fs::remove_file(&dst);
-    res
 }
 
 fn guard_standalone_root_state_dir(

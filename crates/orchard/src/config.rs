@@ -575,7 +575,7 @@ impl Config {
             ipsw_url: opt_str(prov, "ipsw_url").map(String::from),
             ipsw_path: opt_str(prov, "ipsw_path").map(PathBuf::from),
             ramdisk_sha256: opt_str(prov, "ramdisk_sha256").map(String::from),
-            image_size_mib: prov.get_u64("image_size_mib").unwrap_or(1536).max(512),
+            image_size_mib: prov.get_u64("image_size_mib").unwrap_or(10240).max(512),
             nopac: match opt_str(prov, "nopac") {
                 Some(s) => NoPacMode::parse(s)?,
                 None => NoPacMode::Auto,

@@ -245,7 +245,7 @@ in
 
       imageSizeMiB = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 1536;
+        default = 10240;
         description = "Size (MiB) of the auto-provisioned thin HFS+ macOS root disk image.";
       };
 

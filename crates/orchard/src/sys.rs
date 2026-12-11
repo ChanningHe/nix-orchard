@@ -1,11 +1,12 @@
 //! Minimal Linux `aarch64` syscall wrappers, process lifecycle helpers,
 //! `flock` RAII locks, `sd_notify`, and pure-Rust `newc` cpio writer.
 
-use std::ffi::c_int;
+use std::ffi::{c_char, c_int, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
@@ -64,6 +65,24 @@ struct SigAction {
     sa_mask: [u64; 16],
 }
 
+/// glibc `struct statvfs` on 64-bit Linux (`aarch64` / `x86_64`).
+#[repr(C)]
+#[allow(dead_code)]
+struct StatVfs {
+    f_bsize: u64,
+    f_frsize: u64,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_favail: u64,
+    f_fsid: u64,
+    f_flag: u64,
+    f_namemax: u64,
+    f_spare: [u32; 6],
+}
+
 extern "C" {
     fn prctl(option: c_int, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> c_int;
     fn setsid() -> c_int;
@@ -76,6 +95,7 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: u64, timeout: c_int) -> c_int;
     fn sigaction(signum: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
     fn _exit(status: c_int) -> !;
+    fn statvfs(path: *const c_char, buf: *mut StatVfs) -> c_int;
 }
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -227,6 +247,42 @@ pub fn reflink_file(src: &Path, dst: &Path) -> io::Result<()> {
         let _ = fs::remove_file(dst);
         Err(err)
     }
+}
+
+/// Probe whether `FICLONE` works on the filesystem holding `dir` (or its parent
+/// when `dir` does not exist yet).
+pub fn probe_reflink(dir: &Path) -> io::Result<()> {
+    let target_dir = if dir.is_dir() {
+        dir
+    } else if let Some(parent) = dir.parent().filter(|p| p.is_dir()) {
+        parent
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "directory does not exist",
+        ));
+    };
+    let pid = current_pid();
+    let src = target_dir.join(format!(".orchard-reflink-src.{pid}"));
+    let dst = target_dir.join(format!(".orchard-reflink-dst.{pid}"));
+    fs::write(&src, [0xABu8; 4096])?;
+    let res = reflink_file(&src, &dst);
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&dst);
+    res
+}
+
+/// Bytes available to unprivileged users on the filesystem holding `path`.
+pub fn available_bytes(path: &Path) -> io::Result<u64> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut buf = std::mem::MaybeUninit::<StatVfs>::uninit();
+    let rc = unsafe { statvfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let st = unsafe { buf.assume_init() };
+    Ok(st.f_bavail.saturating_mul(st.f_frsize))
 }
 
 /// Ensure a lock file exists and is world-readable (`0644`) so non-owner
