@@ -370,6 +370,17 @@ in
       description = "Extra XNU boot-args passed to xnu.ko.";
     };
 
+    transparentHugepages = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Back guest RAM with transparent huge pages by setting the host-wide
+        `shmem_enabled=advise` and `defrag=defer`. Cloud Hypervisor already
+        madvises guest RAM; `defer` keeps page faults from stalling on direct
+        compaction. Both settings affect the whole host.
+      '';
+    };
+
     storage = {
       mode = lib.mkOption {
         type = lib.types.enum [ "overlay" "direct" ];
@@ -690,6 +701,10 @@ in
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0750 nix-orchard nix-orchard -"
       "d ${builtins.dirOf cfg.consoleLogFile} 0750 nix-orchard nix-orchard -"
+    ]
+    ++ lib.optionals cfg.transparentHugepages [
+      "w /sys/kernel/mm/transparent_hugepage/shmem_enabled - - - - advise"
+      "w /sys/kernel/mm/transparent_hugepage/defrag - - - - defer"
     ];
 
     systemd.services.nix-orchard = {
