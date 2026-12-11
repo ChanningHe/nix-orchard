@@ -7,6 +7,7 @@ use crate::config::{Backend, Config, LifecycleMode, Mode, NetMode, StorageMode};
 use crate::external_builder;
 use crate::fetch;
 use crate::json::JsonValue;
+use crate::prewarm;
 use crate::provision;
 use crate::rpc;
 use crate::storage;
@@ -292,6 +293,7 @@ struct DaemonState {
     ssh_cv: Condvar,
     ssh_cmds: SshCmdQueue,
     snapshot_in_progress: AtomicBool,
+    prewarm_history: Mutex<()>,
 }
 
 impl DaemonState {
@@ -308,6 +310,17 @@ impl DaemonState {
             ssh_cv: Condvar::new(),
             ssh_cmds: SshCmdQueue::new(),
             snapshot_in_progress: AtomicBool::new(false),
+            prewarm_history: Mutex::new(()),
+        }
+    }
+
+    /// Builds only submit names through this RPC; the history file is written
+    /// by the daemon alone (see `prewarm::record_build`).
+    fn record_build_inputs(&self, names: &[JsonValue]) {
+        let names: Vec<&str> = names.iter().filter_map(|n| n.as_str()).collect();
+        let _guard = self.prewarm_history.lock().unwrap();
+        if let Err(e) = prewarm::record_build(&self.cfg.state_dir, &names) {
+            eprintln!("orchard(daemon): WARN: {e}");
         }
     }
 
@@ -1049,6 +1062,10 @@ impl DaemonState {
                         "snapshot_created_epoch",
                         JsonValue::from(snap_meta.as_ref().map(|m| m.created_epoch)),
                     ),
+                    (
+                        "snapshot_prewarm",
+                        external_builder::prewarm_status_json(snap_meta.as_ref()),
+                    ),
                     ("recent_builds", JsonValue::Array(recent_builds)),
                 ])
             }
@@ -1271,7 +1288,6 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
                 let _ = rpc::write_rpc_err(&mut stream, "snapshot capture already in progress");
                 return;
             };
-            let warm_store = req.get_str("warm_store").map(String::from);
             let prewarm_path = req.get_str("prewarm_path").map(String::from);
             let debug = req.get_bool("debug").unwrap_or(false);
             let res = match state.cfg.mode {
@@ -1279,7 +1295,6 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
                     let st_for_swap = Arc::clone(&state);
                     external_builder::capture_external_snapshot_with_swap_hook(
                         &state.cfg,
-                        warm_store.as_deref(),
                         prewarm_path.as_deref(),
                         debug,
                         move || {
@@ -1311,6 +1326,9 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
             if let Err(e) = state.wait_until_ready() {
                 let _ = rpc::write_rpc_err(&mut stream, &e);
                 return;
+            }
+            if let Some(names) = req.get_array("input_names") {
+                state.record_build_inputs(names);
             }
             let mut ext = state.ext.lock().unwrap();
             loop {
@@ -1725,7 +1743,6 @@ fn spawn_bootstrap_thread(state: Arc<DaemonState>) {
                             let st_for_swap = Arc::clone(&state);
                             match external_builder::capture_external_snapshot_with_swap_hook(
                                 &state.cfg,
-                                None,
                                 None,
                                 false,
                                 move || {

@@ -171,9 +171,26 @@ let
     cp -a /overlay/. /dst/ || fail "cp overlay failed"
     chown -R 0:0 /dst || fail "chown rootfs failed"
     chmod 0755 /dst/sbin/orchard-ifconfig /dst/sbin/orchard-mount-nfs /dst/sbin/orchard-ext-ctl \
+               /dst/sbin/dyld-prewarm \
                /dst/private/etc/orchard-ext-init.sh || fail "chmod guest tools failed"
     chmod 0644 /dst/System/Library/LaunchDaemons/*.plist 2>/dev/null || true
     stage_done install_overlay
+
+    # dyld-27104 loads on-disk closures only when this file exists (it only
+    # checks access(F_OK)); the closure directory must pre-exist, dyld never
+    # creates it. Closures are written there by the snapshot capture only.
+    echo "orchard-provision: enabling dyld on-disk closures (DarwinVariant.plist)..."
+    mkdir -p /dst/System/Library/CoreServices /dst/private/var/db/com.apple.dyld/closure \
+      || fail "mkdir dyld closure dir failed"
+    cp /dyld/DarwinVariant.plist /dst/System/Library/CoreServices/DarwinVariant.plist \
+      || fail "install DarwinVariant.plist failed"
+    chown 0:0 /dst/System/Library/CoreServices/DarwinVariant.plist \
+      /dst/private/var/db/com.apple.dyld /dst/private/var/db/com.apple.dyld/closure \
+      || fail "chown dyld closure dir failed"
+    chmod 0644 /dst/System/Library/CoreServices/DarwinVariant.plist || fail "chmod DarwinVariant.plist failed"
+    chmod 0755 /dst/private/var/db/com.apple.dyld /dst/private/var/db/com.apple.dyld/closure \
+      || fail "chmod dyld closure dir failed"
+    stage_done dyld_closures
 
     sync
     umount /dst || fail "umount /dst failed"
@@ -203,7 +220,7 @@ pkgs.runCommand "orchard-provision-initrd.cpio.gz" {
   set -euo pipefail
   ROOT="$PWD/root"
   mkdir -p "$ROOT"/{bin,lib/modules,proc,sys,dev,src,dst,cx,tmp}
-  mkdir -p "$ROOT/overlay/sbin" \
+  mkdir -p "$ROOT/dyld" "$ROOT/overlay/sbin" \
            "$ROOT/overlay/private/etc" \
            "$ROOT/overlay/System/Library/LaunchDaemons"
 
@@ -268,6 +285,15 @@ pkgs.runCommand "orchard-provision-initrd.cpio.gz" {
   cp "${guestTools}/bin/orchard-ifconfig" "$ROOT/overlay/sbin/orchard-ifconfig"
   cp "${guestTools}/bin/orchard-mount-nfs" "$ROOT/overlay/sbin/orchard-mount-nfs"
   cp "${guestTools}/bin/orchard-ext-ctl" "$ROOT/overlay/sbin/orchard-ext-ctl"
+  cp "${guestTools}/bin/dyld-prewarm" "$ROOT/overlay/sbin/dyld-prewarm"
+  # Minimal valid plist: dyld and libsystem_darwin only test for existence.
+  cat > "$ROOT/dyld/DarwinVariant.plist" <<'PLIST_EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict/>
+</plist>
+PLIST_EOF
   cp "${./external/orchard-ext-init.sh}" "$ROOT/overlay/private/etc/orchard-ext-init.sh"
   cp "${./external/com.nix-orchard.external.plist}" \
      "$ROOT/overlay/System/Library/LaunchDaemons/com.nix-orchard.external.plist"
@@ -275,6 +301,7 @@ pkgs.runCommand "orchard-provision-initrd.cpio.gz" {
   chmod 0755 "$ROOT/overlay/sbin/orchard-ifconfig" \
              "$ROOT/overlay/sbin/orchard-mount-nfs" \
              "$ROOT/overlay/sbin/orchard-ext-ctl" \
+             "$ROOT/overlay/sbin/dyld-prewarm" \
              "$ROOT/overlay/private/etc/orchard-ext-init.sh"
   chmod 0644 "$ROOT/overlay/System/Library/LaunchDaemons/com.nix-orchard.external.plist"
 

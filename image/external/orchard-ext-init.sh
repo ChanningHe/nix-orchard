@@ -4,13 +4,19 @@
 #
 # Modes:
 #   (no args)                                          : Boot init -> start orchard-ext-ctl on :7777
-#   --warm <nfs_port> <mnt_port> <store_exp> [prewarm] : Optional pre-snapshot /nix/store mount + UBC warm
+#   --warm <nfs_port> <mnt_port> <store_exp> <jobs> <prewarm|-> <roots|->
+#          : pre-snapshot /nix/store mount, UBC warm of <prewarm>, and dyld closure
+#            pre-warm of the store paths listed in <roots> (one per line)
+#   --check: dyld closure self-check, run in the capture guest right before the
+#            snapshot (a capture guest resumed after vm.snapshot is unreachable)
 #   --run  <nfs_port> <mnt_port> <store_exp> <ctrl_exp>: Mount NFSv3 exports, run .orchard/run.sh, unmount
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export HOME=/private/var/root
 export TMPDIR=/private/tmp
 export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 export _NIX_TEST_NO_SANDBOX=1
+PREWARM_ROOTS=/private/var/run/orchard-prewarm.roots
+PREWARM_BUILT=/private/var/run/orchard-prewarm.built
 
 emit_stage() {
   if [ "${ORCHARD_STREAM_LOGS:-0}" = "1" ]; then
@@ -46,20 +52,65 @@ mount_store_nfs() {
   return 1
 }
 
+# XNU does not clear the pages it frees, so the pages the pre-warm's short-lived
+# processes used stay non-zero, and every restore copies them into fresh host
+# huge pages. XNU hands out its least recently freed pages first, so the
+# dirty pages sit at the end of the free queue: two passes, each taking all
+# free memory but a reserve, reach them without running memory low. Each pass is a few dd
+# processes reading /dev/zero into buffers below the 2 GiB read limit. The
+# snapshot stores all-zero blocks as holes, which a restore skips. Failing
+# here only costs restore time.
+ZERO_RESERVE_MIB=1024
+ZERO_CHUNK_MIB=2047
+zero_pass() {
+  _pages=$(/usr/sbin/sysctl -n vm.page_free_count 2>/dev/null)
+  _psize=$(/usr/sbin/sysctl -n vm.pagesize 2>/dev/null)
+  case "$_pages" in ''|*[!0-9]*) return 1 ;; esac
+  case "$_psize" in ''|*[!0-9]*) return 1 ;; esac
+  _free=$(( _pages * _psize / 1048576 ))
+  _left=$(( _free - ZERO_RESERVE_MIB ))
+  _ok=0
+  while [ "$_left" -gt 0 ]; do
+    _c=$ZERO_CHUNK_MIB
+    [ "$_left" -lt "$_c" ] && _c=$_left
+    /bin/dd if=/dev/zero of=/dev/null bs="${_c}m" count=1 2>/dev/null &
+    _left=$(( _left - _c ))
+  done
+  for _p in $(jobs -p); do wait "$_p" || _ok=1; done
+  echo "orchard-ext: zeroed $(( _free - ZERO_RESERVE_MIB )) MiB of ${_free} MiB free"
+  return "$_ok"
+}
+scrub_memory() {
+  zero_pass && zero_pass || echo "orchard-ext: WARN: zeroing free memory failed"
+}
+
 if [ "${1:-}" = "--warm" ]; then
   NFS_PORT="$2"
   MNT_PORT="$3"
   STORE_EXP="$4"
-  PREWARM="${5:-}"
+  JOBS="${5:-1}"
+  PREWARM="${6:--}"
+  ROOTS="${7:--}"
   if ! mount_store_nfs "$NFS_PORT" "$MNT_PORT" "$STORE_EXP"; then
     echo "orchard-ext: warm mount /nix/store failed"
     exit 99
   fi
-  if [ -n "$PREWARM" ] && [ -e "$PREWARM" ]; then
+  if [ "$PREWARM" != "-" ] && [ -e "$PREWARM" ]; then
     echo "orchard-ext: UBC pre-warming $PREWARM"
     /bin/cat "$PREWARM" >/dev/null 2>&1 || true
   fi
+  # A failed pre-warm only costs speed: report it and keep the snapshot.
+  if [ "$ROOTS" != "-" ] && [ -s "$ROOTS" ]; then
+    echo "orchard-ext: dyld closure pre-warm (-j $JOBS)"
+    /sbin/dyld-prewarm -j "$JOBS" -l "$PREWARM_BUILT" -f "$ROOTS"
+    echo "orchard-prewarm: rc=$?"
+    scrub_memory
+  fi
   exit 0
+fi
+
+if [ "${1:-}" = "--check" ]; then
+  exec /sbin/dyld-prewarm -c "$PREWARM_BUILT"
 fi
 
 if [ "${1:-}" = "--run" ]; then
@@ -153,7 +204,7 @@ echo "orchard-ext: starting guest init"
 /sbin/orchard-ifconfig lo0 127.0.0.1 255.0.0.0
 /sbin/orchard-ifconfig en0 10.77.0.2 255.255.255.0 10.77.0.255
 
-mkdir -p /build /private/tmp /nix/store /private/var/orchard
+mkdir -p /build /private/tmp /nix/store /private/var/orchard /private/var/run
 chmod 1777 /private/tmp /build
 
 # Use native XNU tmpfs for /build when com.apple.filesystems.tmpfs is present in the KC
@@ -162,4 +213,4 @@ if [ -x /sbin/mount_tmpfs ] && /sbin/mount_tmpfs -s 2147483648 /build 2>/dev/nul
   chmod 1777 /build
 fi
 
-exec /sbin/orchard-ext-ctl 7777 /private/etc/orchard-ext-init.sh
+exec /sbin/orchard-ext-ctl 7777 /private/etc/orchard-ext-init.sh "$PREWARM_ROOTS"

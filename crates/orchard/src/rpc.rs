@@ -12,7 +12,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
+/// Sized for `acquire_slot`, which carries up to `prewarm::MAX_RECORD_NAMES`
+/// store path names of the build's inputs.
+pub const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub enum RpcError {

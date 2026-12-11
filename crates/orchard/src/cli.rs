@@ -31,8 +31,11 @@ COMMANDS:
                                               Execute a Nix 2.32+ external-builder request
   status [--json]                             Show mode-aware service, VM & snapshot status
   doctor [--json]                             Run host KVM, reflink, snapshot & Nix diagnostics
-  snapshot [--warm-store <dir>] [--prewarm-path <path>] [--debug] [--force-standalone]
-                                              Capture/refresh Cloud Hypervisor warm snapshot
+  snapshot [--prewarm-path <path>] [--debug] [--force-standalone]
+                                              Capture/refresh Cloud Hypervisor warm snapshot;
+                                              external-builder: pre-mounts /nix/store and
+                                              pre-warms dyld closures for the trusted
+                                              paths recent builds used
   sleep [--force]                             Tear down idle ephemeral VM (ssh-ng mode)
   test [attr]                                 Run aarch64-darwin build test (mode-aware)
   ssh [args...]                               Open SSH session to hosted macOS (ssh-ng mode)
@@ -281,6 +284,21 @@ fn cmd_status(cfg: &Config, as_json: bool) -> i32 {
                 },
                 cfg.external_builder.snapshot_dir.display()
             );
+            if let Some(pw) = status
+                .get("snapshot_prewarm")
+                .filter(|v| v.as_object().is_some())
+            {
+                println!(
+                    "  dyld prewarm : {} closures from {} paths in {}ms, self-check {}{}",
+                    pw.get_u64("closures").unwrap_or(0),
+                    pw.get_u64("roots").unwrap_or(0),
+                    pw.get_u64("prewarm_ms").unwrap_or(0),
+                    pw.get_str("selfcheck").unwrap_or("?"),
+                    pw.get_str("error")
+                        .map(|e| format!(" (WARN: {e})"))
+                        .unwrap_or_default()
+                );
+            }
             if let Some(recent) = status.get_array("recent_builds") {
                 if !recent.is_empty() {
                     println!("  recent builds: {} recorded", recent.len());
@@ -356,6 +374,10 @@ fn offline_status(cfg: &Config) -> JsonValue {
                 ("snapshot_dir", JsonValue::from(snap_dir.to_string_lossy().as_ref())),
                 ("snapshot_present", JsonValue::from(meta.is_some())),
                 ("snapshot_fresh", JsonValue::from(fresh)),
+                (
+                    "snapshot_prewarm",
+                    external_builder::prewarm_status_json(meta.as_ref()),
+                ),
                 ("recent_builds", JsonValue::Array(Vec::new())),
             ])
         }
@@ -734,7 +756,6 @@ fn cmd_snapshot(cfg: &Config, args: &[String], as_json: bool) -> i32 {
         return 1;
     }
 
-    let mut warm_store: Option<String> = None;
     let mut prewarm_path: Option<String> = None;
     let mut debug = false;
     let mut force_standalone = false;
@@ -742,10 +763,6 @@ fn cmd_snapshot(cfg: &Config, args: &[String], as_json: bool) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--warm-store" if i + 1 < args.len() => {
-                warm_store = Some(args[i + 1].clone());
-                i += 2;
-            }
             "--prewarm-path" if i + 1 < args.len() => {
                 prewarm_path = Some(args[i + 1].clone());
                 i += 2;
@@ -769,11 +786,10 @@ fn cmd_snapshot(cfg: &Config, args: &[String], as_json: bool) -> i32 {
     // state_dir are written with the daemon's UID and coordinated with active builds.
     let req = JsonValue::object([
         ("op", JsonValue::from("snapshot")),
-        ("warm_store", JsonValue::from(warm_store.as_deref())),
         ("prewarm_path", JsonValue::from(prewarm_path.as_deref())),
         ("debug", JsonValue::from(debug)),
     ]);
-    match rpc::rpc_call(&cfg.control_socket, &req, Duration::from_secs(300)) {
+    match rpc::rpc_call(&cfg.control_socket, &req, Duration::from_secs(900)) {
         Ok(data) => {
             if as_json {
                 println!("{}", data.to_string_pretty());
@@ -800,12 +816,7 @@ fn cmd_snapshot(cfg: &Config, args: &[String], as_json: bool) -> i32 {
 
     match cfg.mode {
         Mode::ExternalBuilder => {
-            match external_builder::capture_external_snapshot(
-                cfg,
-                warm_store.as_deref(),
-                prewarm_path.as_deref(),
-                debug,
-            ) {
+            match external_builder::capture_external_snapshot(cfg, prewarm_path.as_deref(), debug) {
                 Ok(data) => {
                     if as_json {
                         println!("{}", data.to_string_pretty());

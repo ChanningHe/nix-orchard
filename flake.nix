@@ -270,25 +270,36 @@
           grep -q '^orchard 0\.2\.0$' "$out"
         '';
 
-        # Verify all 3 Darwin arm64 Mach-O guest tools (magic 0xfeedfacf -> cffaedfe)
+        # Verify all Darwin arm64 Mach-O guest tools (magic 0xfeedfacf -> cffaedfe)
         # and run host Linux unit test of orchard-ext-ctl framed protocol
         guest-tools-unit = pkgs.runCommand "check-guest-tools" {
           nativeBuildInputs = [ guestTools pkgs.gcc pkgs.python3 pkgs.coreutils ];
         } ''
           set -euo pipefail
-          for bin in orchard-ifconfig orchard-mount-nfs orchard-ext-ctl; do
+          for bin in orchard-ifconfig orchard-mount-nfs orchard-ext-ctl dyld-prewarm; do
             test -x "${guestTools}/bin/$bin"
             MAGIC=$(od -An -tx1 -N4 "${guestTools}/bin/$bin" | tr -d ' \n')
             test "$MAGIC" = "cffaedfe"
           done
+
+          # dyld-prewarm's Mach-O and fd-3 record guards, compiled natively on Linux
+          cc -O2 -Wall -o "$TMPDIR/dyld-prewarm-test" ${./guest-tools}/dyld-prewarm-test.c
+          "$TMPDIR/dyld-prewarm-test"
 
           # Compile orchard-ext-ctl natively on Linux and verify framed FPING/FWARM/FRUN + legacy PING
           cc -O2 -Wall -Wextra -o "$TMPDIR/ext-ctl" ${./guest-tools/orchard-ext-ctl.c}
           cat > "$TMPDIR/mock-runner.sh" <<'EOF'
           #!/bin/sh
           if [ "$1" = "--warm" ]; then
-            echo "warm-ok:$2:$3:$4"
+            echo "warm-ok:$2:$3:$4:$5:$6"
+            if [ "$7" != "-" ]; then
+              sed 's/^/root:/' "$7"
+            fi
             exit 0
+          fi
+          if [ "$1" = "--check" ]; then
+            echo "check-ran"
+            exit 5
           fi
           if [ "$1" = "--run" ]; then
             echo "MOUNTING" >&3
@@ -309,7 +320,8 @@
           port = s0.getsockname()[1]
           s0.close()
 
-          p = subprocess.Popen([ctl, str(port), runner], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          roots_file = os.path.join(os.environ["TMPDIR"], "prewarm.roots")
+          p = subprocess.Popen([ctl, str(port), runner, roots_file], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
           try:
               def connect():
                   for _ in range(50):
@@ -353,20 +365,34 @@
               assert c.recv(32) == b"PONG\n"
               c.close()
 
-              # 3. Framed FWARM
-              c = connect()
-              send_framed(c, "FWARM 2049 2050 /nix/store")
-              frames = []
-              while True:
-                  fr = recv_frame(c)
-                  if fr is None:
-                      break
-                  frames.append(fr)
-                  if fr[0] == 0x13:
-                      break
-              c.close()
-              assert any(ft == 0x12 and b"warm-ok:2049:2050:/nix/store" in pl for ft, pl in frames), frames
-              assert frames[-1] == (0x13, b"0"), frames
+              def run_framed(cmd):
+                  c = connect()
+                  send_framed(c, cmd)
+                  logs = b""
+                  while True:
+                      fr = recv_frame(c)
+                      if fr is None:
+                          raise RuntimeError("no DONE for " + cmd)
+                      if fr[0] == 0x12:
+                          logs += fr[1]
+                      if fr[0] == 0x13:
+                          c.close()
+                          return fr[1], logs
+
+              # 3. Framed FWARM without roots (the form orchard sends when nothing is hot)
+              done, logs = run_framed("FWARM 2049 2050 /nix/store 8 -")
+              assert done == b"0" and b"warm-ok:2049:2050:/nix/store:8:-" in logs, logs
+              assert b"root:" not in logs, logs
+
+              # 3b. Framed FWARM with one guest root per line after the command line
+              done, logs = run_framed("FWARM 2049 2050 /nix/store 4 /p\n/nix/store/aaa-x\n/nix/store/bbb-y\n")
+              assert done == b"0", (done, logs)
+              assert b"warm-ok:2049:2050:/nix/store:4:/p" in logs, logs
+              assert b"root:/nix/store/aaa-x\nroot:/nix/store/bbb-y\n" in logs, logs
+
+              # 3c. Framed FCHECK reports the runner's exit status
+              done, logs = run_framed("FCHECK")
+              assert (done, logs) == (b"5", b"check-ran\n"), (done, logs)
 
               # 4. Framed FRUN
               c = connect()
@@ -422,6 +448,7 @@
                        bin/rewrite-dyld-cache \
                        lib/modules/fuse.ko lib/modules/hfsplus.ko \
                        overlay/sbin/orchard-ifconfig overlay/sbin/orchard-mount-nfs overlay/sbin/orchard-ext-ctl \
+                       overlay/sbin/dyld-prewarm dyld/DarwinVariant.plist \
                        overlay/private/etc/orchard-ext-init.sh \
                        overlay/System/Library/LaunchDaemons/com.nix-orchard.external.plist; do
             grep -qx "$entry" "$TMPDIR/toc.txt"

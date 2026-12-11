@@ -844,7 +844,7 @@ pub fn provision_disk_image(
     );
     let meta_path = PathBuf::from(format!("{}.provision-meta", dest_img.display()));
     let expected_meta = format!(
-        "v2|src={}|initrd={}|size_mib={}|nopac={}|uuid={}",
+        "v3|src={}|initrd={}|size_mib={}|nopac={}|uuid={}",
         source.fingerprint_key(),
         initrd_sig,
         cfg.provisioning.image_size_mib,

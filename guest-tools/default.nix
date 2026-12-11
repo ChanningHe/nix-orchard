@@ -25,4 +25,10 @@ pkgs.runCommand "nix-orchard-guest-tools" {
   ld64.lld -arch arm64 -platform_version macos 15.0 15.0 \
     -execute -o "$out/bin/orchard-ext-ctl" orchard-ext-ctl.o ${./libSystem.tbd}
   ldid -S "$out/bin/orchard-ext-ctl"
+
+  clang -target arm64-apple-macos15 -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin \
+    -c ${./dyld-prewarm.c} -o dyld-prewarm.o
+  ld64.lld -arch arm64 -platform_version macos 15.0 15.0 \
+    -execute -o "$out/bin/dyld-prewarm" dyld-prewarm.o ${./libSystem.tbd}
+  ldid -S "$out/bin/dyld-prewarm"
 ''

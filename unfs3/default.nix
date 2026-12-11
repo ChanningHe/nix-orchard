@@ -8,5 +8,6 @@ pkgs.unfs3.overrideAttrs (old: {
     ./symlink-dirfh.patch
     ./no-setid.patch
     ./dot-names.patch
+    ./fh-preload.patch
   ];
 })

@@ -19,10 +19,16 @@
  *      FPING
  *        -> sync() x2 -> 0x15 PONG "ready"
  *
- *      FWARM <nfs_port> <mount_port> <store_export> [prewarm_path]
- *        -> runs "<runner> --warm ..." streaming output as 0x12 LOG (and any
- *           fd 3 stage lines as 0x11 STAGE) -> 0x13 DONE "<rc>", then returns
- *           to accept()
+ *      FWARM <nfs_port> <mount_port> <store_export> <jobs> <prewarm_path|->
+ *            [\n<root>\n<root>...]
+ *        -> writes the lines after the first one (dyld pre-warm roots) to
+ *           <roots_file>, runs "<runner> --warm <nfs_port> <mount_port>
+ *           <store_export> <jobs> <prewarm_path|-> <roots_file|->" streaming
+ *           output as 0x12 LOG (and any fd 3 stage lines as 0x11 STAGE) ->
+ *           0x13 DONE "<rc>", then returns to accept()
+ *
+ *      FCHECK
+ *        -> runs "<runner> --check" like FWARM (dyld closure self-check)
  *
  *      FRUN <epoch> <nfs_port> <mount_port> <store_export> <ctrl_export>
  *        -> settimeofday(epoch) if epoch > 0, sends 0x10 OK "", closes listen
@@ -35,14 +41,16 @@
  *      PING
  *        -> sync() x2 -> "PONG\n"
  *      WARM <nfs_port> <mount_port> <store_export> [prewarm_path]
- *        -> runs "<runner> --warm ..." -> "WARMED <rc>\n", returns to accept()
+ *        -> runs "<runner> --warm ... 1 <prewarm_path|-> -" -> "WARMED <rc>\n",
+ *           returns to accept()
  *      RUN <epoch> <nfs_port> <mount_port> <store_export> <ctrl_export>
  *        -> settimeofday(epoch) if epoch > 1000000000, replies "OK\n", closes
  *           listen socket, runs "<runner> --run ...", replies "DONE <rc>\n",
  *           and exits with <rc>.
  *
  * Usage:
- *   orchard-ext-ctl <port> <runner_script>
+ *   orchard-ext-ctl <port> <runner_script> [roots_file]
+ *   (without roots_file, an FWARM carrying roots is rejected)
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -59,6 +67,7 @@
 #include <sys/select.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -101,6 +110,7 @@ int select(int, void *, void *, void *, void *);
 int inet_pton(int, const char *, void *);
 long read(int, void *, size_t);
 long write(int, const void *, size_t);
+int open(const char *, int, ...);
 int pipe(int[2]);
 int dup(int);
 int dup2(int, int);
@@ -144,6 +154,10 @@ static int orchard_fd_isset(int fd, const orchard_fd_set *s) {
 #define IPPROTO_TCP  6
 #define TCP_NODELAY  1
 #define EINTR        4
+#define O_WRONLY     0x0001
+#define O_CREAT      0x0200
+#define O_TRUNC      0x0400
+#define O_NOFOLLOW   0x0100
 
 struct in_addr {
     uint32_t s_addr;
@@ -470,6 +484,61 @@ static int run_child_framed(int cfd, int lfd, int ufd, char *const argv[], char 
     return wait_child(pid);
 }
 
+/* Write the FWARM roots to `path` (0600, never through a symlink). */
+static int write_roots_file(const char *path, const char *body, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    int rc = 0;
+    size_t off = 0;
+    while (off < len) {
+        long n = write(fd, body + off, len - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            rc = -1;
+            break;
+        }
+        off += (size_t)n;
+    }
+    if (close(fd) < 0) rc = -1;
+    return rc;
+}
+
+/* FWARM: the first line is the command, the rest are pre-warm roots. */
+static void handle_fwarm(int cfd, int lfd, int ufd, char *runner, const char *roots_path,
+                         char *frame, char *const envp[]) {
+    char *body = frame;
+    while (*body && *body != '\n') body++;
+    size_t body_len = 0;
+    if (*body == '\n') {
+        *body++ = '\0';
+        body_len = strlen(body);
+    }
+    char *toks[8];
+    int ntoks = split_tokens(frame, toks, 8);
+    if (ntoks < 6) {
+        write_frame_str(cfd, FRAME_ERR, "invalid FWARM arguments");
+        return;
+    }
+    char *roots_arg = "-";
+    if (body_len > 0) {
+        if (roots_path == NULL) {
+            write_frame_str(cfd, FRAME_ERR, "FWARM roots unsupported: no roots file configured");
+            return;
+        }
+        if (write_roots_file(roots_path, body, body_len) < 0) {
+            write_frame_str(cfd, FRAME_ERR, "FWARM roots: cannot write roots file");
+            return;
+        }
+        roots_arg = (char *)roots_path;
+    }
+    char *cargv[] = {"/bin/sh", runner, "--warm", toks[1], toks[2], toks[3], toks[4], toks[5],
+                     roots_arg, NULL};
+    int rc = run_child_framed(cfd, lfd, ufd, cargv, envp);
+    char rc_buf[32];
+    snprintf(rc_buf, sizeof(rc_buf), "%d", rc);
+    write_frame_str(cfd, FRAME_DONE, rc_buf);
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <port> <runner_script>\n", argv[0]);
@@ -478,6 +547,7 @@ int main(int argc, char **argv, char **envp) {
 
     uint16_t port = (uint16_t)strtoul(argv[1], NULL, 10);
     char *runner = argv[2];
+    const char *roots_path = argc >= 4 ? argv[3] : NULL;
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
@@ -592,6 +662,12 @@ int main(int argc, char **argv, char **envp) {
             }
             g_frame_buf[flen] = '\0';
 
+            if (strncmp(g_frame_buf, "FWARM ", 6) == 0) {
+                handle_fwarm(cfd, lfd, ufd, runner, roots_path, g_frame_buf, envp);
+                close(cfd);
+                continue;
+            }
+
             char *toks[8];
             int ntoks = split_tokens(g_frame_buf, toks, 8);
             if (ntoks <= 0) {
@@ -608,23 +684,8 @@ int main(int argc, char **argv, char **envp) {
                 continue;
             }
 
-            if (strcmp(toks[0], "FWARM") == 0) {
-                if (ntoks < 4) {
-                    write_frame_str(cfd, FRAME_ERR, "invalid FWARM arguments");
-                    close(cfd);
-                    continue;
-                }
-                char *cargv[8];
-                int ci = 0;
-                cargv[ci++] = "/bin/sh";
-                cargv[ci++] = runner;
-                cargv[ci++] = "--warm";
-                cargv[ci++] = toks[1]; /* nfs_port */
-                cargv[ci++] = toks[2]; /* mount_port */
-                cargv[ci++] = toks[3]; /* store_export */
-                if (ntoks >= 5) cargv[ci++] = toks[4]; /* optional prewarm_path */
-                cargv[ci] = NULL;
-
+            if (strcmp(toks[0], "FCHECK") == 0) {
+                char *cargv[] = {"/bin/sh", runner, "--check", NULL};
                 int rc = run_child_framed(cfd, lfd, ufd, cargv, envp);
                 char rc_buf[32];
                 snprintf(rc_buf, sizeof(rc_buf), "%d", rc);
@@ -702,7 +763,7 @@ int main(int argc, char **argv, char **envp) {
         }
 
         if (strcmp(toks[0], "WARM") == 0 && ntoks >= 4) {
-            char *cargv[8];
+            char *cargv[12];
             int ci = 0;
             cargv[ci++] = "/bin/sh";
             cargv[ci++] = runner;
@@ -710,7 +771,9 @@ int main(int argc, char **argv, char **envp) {
             cargv[ci++] = toks[1]; /* nfs_port */
             cargv[ci++] = toks[2]; /* mount_port */
             cargv[ci++] = toks[3]; /* store_export */
-            if (ntoks >= 5) cargv[ci++] = toks[4]; /* optional prewarm path */
+            cargv[ci++] = "1";     /* jobs */
+            cargv[ci++] = ntoks >= 5 ? toks[4] : "-"; /* prewarm path */
+            cargv[ci++] = "-";     /* no dyld pre-warm roots */
             cargv[ci] = NULL;
             int rc = run_child_legacy(cfd, lfd, ufd, cargv, envp);
             char rep[64];

@@ -192,6 +192,7 @@ pub fn start_unfsd(
     exports: &[PathBuf],
     nfs_port: u16,
     mount_port: u16,
+    env: &[(&str, &Path)],
     debug: bool,
 ) -> Result<ManagedChild, String> {
     if let Some(parent) = exports_path.parent() {
@@ -221,6 +222,7 @@ pub fn start_unfsd(
             "-l",
             "127.0.0.1",
         ])
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(if debug { Stdio::inherit() } else { Stdio::null() });

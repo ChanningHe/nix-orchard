@@ -7,6 +7,7 @@
 use crate::ch;
 use crate::config::Config;
 use crate::json::{self, JsonValue};
+use crate::prewarm::{self, PrewarmMeta};
 use crate::rpc;
 use crate::storage;
 use crate::sys::{self, FileLock};
@@ -43,6 +44,7 @@ pub struct BuildRequest {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub outputs: BTreeMap<String, String>,
+    pub input_paths: Vec<String>,
     pub store_dir: String,
     pub real_store_dir: String,
     pub tmp_dir_in_sandbox: String,
@@ -90,9 +92,14 @@ impl BuildRequest {
             args.push(s.to_string());
         }
 
-        if root.get_array("inputPaths").is_none() {
-            return Err("missing required array field 'inputPaths' in build request".into());
-        }
+        let input_paths = root
+            .get_array("inputPaths")
+            .ok_or_else(|| {
+                "missing required array field 'inputPaths' in build request".to_string()
+            })?
+            .iter()
+            .filter_map(|p| p.as_str().map(String::from))
+            .collect();
 
         let env_obj = root
             .get_object("env")
@@ -119,6 +126,7 @@ impl BuildRequest {
             args,
             env,
             outputs,
+            input_paths,
             store_dir,
             real_store_dir,
             tmp_dir_in_sandbox,
@@ -205,7 +213,22 @@ pub fn cleanup_partial_outputs(req: &BuildRequest) {
 pub struct SnapshotMeta {
     pub fingerprint: String,
     pub created_epoch: u64,
+    pub prewarm: Option<PrewarmMeta>,
 }
+
+fn snapshot_meta_json(fp: &str, epoch: u64, prewarm: &PrewarmMeta) -> JsonValue {
+    JsonValue::object([
+        ("version", JsonValue::from(3)),
+        ("fingerprint", JsonValue::from(fp)),
+        ("created_epoch", JsonValue::from(epoch)),
+        ("prewarm", prewarm.to_json()),
+    ])
+}
+
+/// Handles the capture guest holds, as "dev ino gen path" lines recorded by
+/// the capture unfsd. A build's fresh unfsd preloads them: resolving a handle
+/// it has never seen otherwise searches the whole host file system.
+const FH_PRELOAD_FILE: &str = "nfs-fh.preload";
 
 pub fn read_snapshot_meta(snapshot_dir: &Path) -> Option<SnapshotMeta> {
     let vm_dir = snapshot_dir.join("vm");
@@ -223,10 +246,17 @@ pub fn read_snapshot_meta(snapshot_dir: &Path) -> Option<SnapshotMeta> {
     let val = json::parse(&raw).ok()?;
     let fingerprint = val.get_str("fingerprint")?.to_string();
     let created_epoch = val.get_u64("created_epoch").unwrap_or(0);
+    let prewarm = val.get("prewarm").and_then(PrewarmMeta::from_json);
     Some(SnapshotMeta {
         fingerprint,
         created_epoch,
+        prewarm,
     })
+}
+
+pub fn prewarm_status_json(meta: Option<&SnapshotMeta>) -> JsonValue {
+    meta.and_then(|m| m.prewarm.as_ref())
+        .map_or(JsonValue::Null, PrewarmMeta::to_json)
 }
 
 pub fn snapshot_is_valid(snapshot_dir: &Path, expected_fp: &str) -> Option<SnapshotMeta> {
@@ -327,7 +357,7 @@ struct SlotGuard {
 }
 
 impl SlotGuard {
-    fn acquire(cfg: &Config, job_id: &str) -> Result<Self, String> {
+    fn acquire(cfg: &Config, job_id: &str, input_paths: &[String]) -> Result<Self, String> {
         // Quick status check so builds started during first-time async provisioning
         // print a helpful progress message before waiting on `acquire_slot`.
         if let Ok(st) = rpc::rpc_call(
@@ -343,10 +373,12 @@ impl SlotGuard {
                 );
             }
         }
+        let input_names = prewarm::record_names(input_paths);
         let req = JsonValue::object([
             ("op", JsonValue::from("acquire_slot")),
             ("job_id", JsonValue::from(job_id)),
             ("pid", JsonValue::from(sys::current_pid())),
+            ("input_names", JsonValue::from(input_names)),
         ]);
         match rpc::rpc_call(&cfg.control_socket, &req, Duration::from_secs(3600)) {
             Ok(_) => Ok(Self {
@@ -559,59 +591,159 @@ fn wait_for_guest_ping(
     ))
 }
 
+/// Send one framed command and collect its streamed output until `DONE`.
+fn run_framed_command(
+    ctrl_port: u16,
+    cmd: &str,
+    timeout: Duration,
+) -> Result<(i32, String), String> {
+    let verb = cmd.split_whitespace().next().unwrap_or("?");
+    let addr = SocketAddr::from(([127, 0, 0, 1], ctrl_port));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect for {verb} failed: {e}"))?;
+    let _ = s.set_nodelay(true);
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    write_framed_cmd(&mut s, cmd).map_err(|e| format!("write {verb} failed: {e}"))?;
+    let mut log = Vec::new();
+    loop {
+        match read_guest_frame(&mut s) {
+            Ok(Some((FRAME_DONE, payload))) => {
+                let rc = String::from_utf8_lossy(&payload)
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(1);
+                return Ok((rc, String::from_utf8_lossy(&log).into_owned()));
+            }
+            Ok(Some((FRAME_LOG, payload))) => log.extend_from_slice(&payload),
+            Ok(Some((FRAME_STAGE | FRAME_OK, _))) => continue,
+            Ok(Some((FRAME_ERR, payload))) => {
+                return Err(format!(
+                    "guest {verb} error: {}",
+                    String::from_utf8_lossy(&payload)
+                ));
+            }
+            Ok(other) => return Err(format!("unexpected {verb} frame: {other:?}")),
+            Err(e) => return Err(format!("{verb} read failed: {e}")),
+        }
+    }
+}
+
+/// Upper bound for mounting the store and pre-warming in the capture guest;
+/// `dyld-prewarm` kills each child after 10 s, so this only trips on a hung guest.
+const FWARM_TIMEOUT: Duration = Duration::from_secs(600);
+
+struct WarmOutcome {
+    roots: usize,
+    report: BTreeMap<String, String>,
+}
+
 fn guest_warm_store(
     ctrl_port: u16,
     framed: bool,
     store_export: &str,
     prewarm_path: Option<&str>,
-) -> Result<(), String> {
-    let extra = prewarm_path
-        .filter(|s| !s.is_empty())
-        .map(|s| format!(" {s}"))
-        .unwrap_or_default();
-    if framed {
-        let addr = SocketAddr::from(([127, 0, 0, 1], ctrl_port));
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-            .map_err(|e| format!("connect for FWARM failed: {e}"))?;
-        let _ = s.set_nodelay(true);
-        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-        let cmd = format!("FWARM {NFS_PORT} {MOUNT_PORT} {store_export}{extra}");
-        write_framed_cmd(&mut s, &cmd).map_err(|e| format!("write FWARM failed: {e}"))?;
-        loop {
-            match read_guest_frame(&mut s) {
-                Ok(Some((FRAME_DONE, payload))) => {
-                    let txt = String::from_utf8_lossy(&payload);
-                    let rc: i32 = txt
-                        .split_whitespace()
-                        .next()
-                        .and_then(|t| t.parse().ok())
-                        .unwrap_or(1);
-                    if rc == 0 {
-                        return Ok(());
-                    }
-                    return Err(format!("guest FWARM returned rc={rc} ({txt})"));
-                }
-                Ok(Some((FRAME_OK, _))) => return Ok(()),
-                Ok(Some((FRAME_STAGE | FRAME_LOG, _))) => continue,
-                Ok(Some((FRAME_ERR, payload))) => {
-                    return Err(format!(
-                        "guest FWARM error: {}",
-                        String::from_utf8_lossy(&payload)
-                    ));
-                }
-                Ok(other) => return Err(format!("unexpected FWARM frame: {other:?}")),
-                Err(e) => return Err(format!("FWARM read failed: {e}")),
-            }
-        }
-    } else {
+    jobs: u32,
+    roots: &[String],
+    debug: bool,
+) -> Result<WarmOutcome, String> {
+    if !framed {
+        let extra = prewarm_path
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" {s}"))
+            .unwrap_or_default();
         let cmd = format!("WARM {NFS_PORT} {MOUNT_PORT} {store_export}{extra}");
         let rep = legacy_ctl_exchange(ctrl_port, &cmd, Duration::from_secs(30));
         if rep.as_deref() != Some("WARMED 0") {
             return Err(format!("guest WARM failed: {rep:?}"));
         }
-        Ok(())
+        return Ok(WarmOutcome {
+            roots: 0,
+            report: BTreeMap::new(),
+        });
     }
+    let (cmd, used) = prewarm::fwarm_command(store_export, jobs, prewarm_path, roots);
+    if used < roots.len() {
+        eprintln!(
+            "orchard(snap): WARN: FWARM frame holds {used} of {} pre-warm roots",
+            roots.len()
+        );
+    }
+    let (rc, log) = run_framed_command(ctrl_port, &cmd, FWARM_TIMEOUT)?;
+    if debug {
+        eprint!("{log}");
+    }
+    if rc != 0 {
+        return Err(format!("guest FWARM returned rc={rc}: {}", log.trim()));
+    }
+    Ok(WarmOutcome {
+        roots: used,
+        report: prewarm::parse_report(&log),
+    })
+}
+
+/// Self-check right before `vm.pause`, in the boot and mounts the snapshot
+/// captures. A capture VM resumed after `vm.snapshot` never answers on its
+/// vhost-user network again, so the check cannot run after the snapshot; the
+/// probe (`true --version` when available) exits and leaves no process behind.
+fn finish_prewarm(ctrl_port: u16, warm: &WarmOutcome, debug: bool) -> PrewarmMeta {
+    let num = |r: &BTreeMap<String, String>, k: &str| -> u64 {
+        r.get(k).and_then(|v| v.parse().ok()).unwrap_or(0)
+    };
+    let secs: f64 = warm
+        .report
+        .get("secs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    let mut meta = PrewarmMeta {
+        roots: warm.roots as u64,
+        built: num(&warm.report, "built"),
+        rejected: num(&warm.report, "rejected"),
+        closures: 0,
+        prewarm_ms: (secs * 1000.0) as u64,
+        selfcheck: "fail".into(),
+        error: None,
+    };
+    let tool_rc = warm
+        .report
+        .get("rc")
+        .map(String::as_str)
+        .unwrap_or("missing");
+    if tool_rc != "0" {
+        meta.error = Some(format!("dyld-prewarm exit status {tool_rc}"));
+    }
+    match run_framed_command(ctrl_port, "FCHECK", Duration::from_secs(60)) {
+        Ok((rc, log)) => {
+            if debug {
+                eprint!("{log}");
+            }
+            meta.closures = num(&prewarm::parse_report(&log), "closures");
+            if rc == 0 {
+                meta.selfcheck = "pass".into();
+            } else {
+                meta.error
+                    .get_or_insert(format!("self-check exit status {rc}: {}", log.trim()));
+            }
+        }
+        Err(e) => meta.error = Some(format!("self-check failed: {e}")),
+    }
+    meta
+}
+
+/// The pre-warm roots for this capture: hot paths with a trusted signature.
+fn prewarm_roots(cfg: &Config) -> Result<Vec<String>, String> {
+    let hot = prewarm::load_history(&cfg.state_dir).hot_set();
+    if hot.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trusted = prewarm::select_trusted(&cfg.tools.nix, &hot)?;
+    eprintln!(
+        "orchard(snap): pre-warm set: {} hot paths, {} with a trusted signature",
+        hot.len(),
+        trusted.len()
+    );
+    Ok(trusted)
 }
 
 enum GuestSession {
@@ -744,7 +876,7 @@ pub fn run_external_build(
 
     let pid = sys::current_pid();
     let job_id = format!("ext-{pid}");
-    let mut slot_guard = match SlotGuard::acquire(cfg, &job_id) {
+    let mut slot_guard = match SlotGuard::acquire(cfg, &job_id, &req.input_paths) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("orchard(ext): {e}");
@@ -863,12 +995,19 @@ pub fn run_external_build(
         vec![real_store.clone(), top_tmp.clone()]
     };
 
+    let fh_preload = snap_dir.join(FH_PRELOAD_FILE);
+    let unfsd_env: &[(&str, &Path)] = if use_snapshot && fh_preload.is_file() {
+        &[("UNFSD_FH_PRELOAD", &fh_preload)]
+    } else {
+        &[]
+    };
     let _unfsd = match vmm::start_unfsd(
         &cfg.tools.unfsd,
         &exports_file,
         &exports,
         NFS_PORT,
         MOUNT_PORT,
+        unfsd_env,
         debug,
     ) {
         Ok(p) => p,
@@ -1204,11 +1343,10 @@ pub fn run_external_build(
 /// guarded by an exclusive `flock`.
 pub fn capture_external_snapshot(
     cfg: &Config,
-    warm_store: Option<&str>,
     prewarm_path: Option<&str>,
     debug: bool,
 ) -> Result<JsonValue, String> {
-    capture_external_snapshot_with_swap_hook(cfg, warm_store, prewarm_path, debug, || ())
+    capture_external_snapshot_with_swap_hook(cfg, prewarm_path, debug, || ())
 }
 
 /// Variant of `capture_external_snapshot` allowing `orchard daemon` to pause new
@@ -1216,7 +1354,6 @@ pub fn capture_external_snapshot(
 /// so active builds drain cleanly without starving `LOCK_EX`.
 pub fn capture_external_snapshot_with_swap_hook<G, F>(
     cfg: &Config,
-    warm_store: Option<&str>,
     prewarm_path: Option<&str>,
     debug: bool,
     on_before_swap: F,
@@ -1264,24 +1401,27 @@ where
             .map_err(|e| format!("failed to allocate control port: {e}"))?;
         let _passt = vmm::start_passt_external(&cfg.tools.passt, &passt_sock, ctrl_port, debug)?;
 
-        let mut _unfsd: Option<ManagedChild> = None;
-        let mut warm_store_export: Option<String> = None;
-
-        if let Some(ws) = warm_store.filter(|s| !s.is_empty()) {
-            let real_ws = fs::canonicalize(ws)
-                .map_err(|e| format!("warm_store {ws} not accessible: {e}"))?;
-            let exports_file = work_dir.join("warm.exports");
-            let u = vmm::start_unfsd(
-                &cfg.tools.unfsd,
-                &exports_file,
-                std::slice::from_ref(&real_ws),
-                NFS_PORT,
-                MOUNT_PORT,
-                debug,
-            )?;
-            _unfsd = Some(u);
-            warm_store_export = Some(real_ws.to_string_lossy().into_owned());
-        }
+        // Builds mount the canonical real store, and the guest keeps a mount
+        // only if the spec matches, so the capture pre-mounts that same export.
+        // It is always the host store: the pre-warm's signature check looks the
+        // roots up there, so the guest must execute exactly those files.
+        let real_ws = fs::canonicalize(prewarm::STORE_DIR)
+            .map_err(|e| format!("{} not accessible: {e}", prewarm::STORE_DIR))?;
+        let fh_record = work_dir.join("fh.record");
+        let _unfsd = vmm::start_unfsd(
+            &cfg.tools.unfsd,
+            &work_dir.join("warm.exports"),
+            std::slice::from_ref(&real_ws),
+            NFS_PORT,
+            MOUNT_PORT,
+            &[("UNFSD_FH_RECORD", &fh_record)],
+            debug,
+        )?;
+        let real_ws_str = real_ws.to_string_lossy().into_owned();
+        let (roots, roots_err) = match prewarm_roots(cfg) {
+            Ok(r) => (r, None),
+            Err(e) => (Vec::new(), Some(format!("pre-warm set: {e}"))),
+        };
 
         let mut ch_proc = vmm::start_cloud_hypervisor_cold(
             cfg,
@@ -1312,12 +1452,29 @@ where
             if framed { "framed" } else { "legacy" }
         );
 
-        if let Some(real_ws_str) = &warm_store_export {
-            guest_warm_store(ctrl_port, framed, real_ws_str, prewarm_path)?;
-            // Final sync PING after warm mount
-            let _ = wait_for_guest_ping(ctrl_port, &mut ch_proc, Duration::from_secs(5))?;
-            eprintln!("orchard(snap): pre-mounted & warmed /nix/store ({real_ws_str})");
+        let warm = guest_warm_store(
+            ctrl_port,
+            framed,
+            &real_ws_str,
+            prewarm_path,
+            cfg.resources.cpus,
+            &roots,
+            debug,
+        )?;
+        let prewarm_meta = if warm.roots == 0 {
+            PrewarmMeta::skipped(roots_err)
+        } else {
+            finish_prewarm(ctrl_port, &warm, debug)
+        };
+        if let Some(e) = &prewarm_meta.error {
+            eprintln!("orchard(snap): WARN: dyld pre-warm degraded, snapshot kept: {e}");
         }
+        // Final sync PING after warm mount
+        let _ = wait_for_guest_ping(ctrl_port, &mut ch_proc, Duration::from_secs(5))?;
+        eprintln!(
+            "orchard(snap): pre-mounted /nix/store ({real_ws_str}), pre-warm roots={}",
+            warm.roots
+        );
 
         thread::sleep(Duration::from_millis(50));
         ch::vm_pause(&api_sock).map_err(|e| format!("vm.pause failed: {e}"))?;
@@ -1325,6 +1482,12 @@ where
         ch::vm_snapshot(&api_sock, &dest_url).map_err(|e| format!("vm.snapshot failed: {e}"))?;
         make_snapshot_group_readable(&tmp_snap)
             .map_err(|e| format!("failed to make snapshot group-readable: {e}"))?;
+        if fh_record.is_file() {
+            let dst = tmp_snap.join(FH_PRELOAD_FILE);
+            fs::copy(&fh_record, &dst)
+                .and_then(|_| fs::set_permissions(&dst, fs::Permissions::from_mode(0o640)))
+                .map_err(|e| format!("failed to save NFS handle preload: {e}"))?;
+        }
 
         let disk_snap = tmp_snap.join("disk-snap.raw");
         let clone_method = storage::clone_disk_cow(&disk_overlay, &disk_snap)
@@ -1335,17 +1498,7 @@ where
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let fp = cfg.snapshot_fingerprint();
-        let meta = JsonValue::object([
-            ("version", JsonValue::from(2)),
-            ("fingerprint", JsonValue::from(fp.as_str())),
-            ("created_epoch", JsonValue::from(epoch)),
-            (
-                "warm_store",
-                warm_store_export.as_deref().map_or(JsonValue::Null, |ws| {
-                    JsonValue::object([("store_export", JsonValue::from(ws))])
-                }),
-            ),
-        ]);
+        let meta = snapshot_meta_json(&fp, epoch, &prewarm_meta);
         fs::write(tmp_snap.join("meta.json"), meta.to_string_pretty() + "\n")
             .map_err(|e| format!("failed to write meta.json: {e}"))?;
 
@@ -1396,6 +1549,7 @@ where
             ("ready_ms", JsonValue::from(ready_ms)),
             ("total_ms", JsonValue::from(total_ms)),
             ("disk_clone_method", JsonValue::from(clone_method.as_str())),
+            ("prewarm", prewarm_meta.to_json()),
         ]))
     })();
 
@@ -1445,6 +1599,52 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    fn fake_snapshot_dir(tag: &str, meta: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orchard-meta-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("vm")).unwrap();
+        for f in [
+            "disk-snap.raw",
+            "vm/config.json",
+            "vm/memory-ranges",
+            "vm/state.json",
+        ] {
+            fs::write(dir.join(f), b"").unwrap();
+        }
+        fs::write(dir.join("meta.json"), meta).unwrap();
+        dir
+    }
+
+    #[test]
+    fn snapshot_meta_json_records_prewarm_outcome() {
+        let pw = PrewarmMeta {
+            roots: 75,
+            built: 400,
+            rejected: 1,
+            closures: 400,
+            prewarm_ms: 6380,
+            selfcheck: "pass".into(),
+            error: Some("dyld-prewarm exit status 3".into()),
+        };
+        let meta = snapshot_meta_json("fp-1", 1797000000, &pw);
+        let dir = fake_snapshot_dir("new", &(meta.to_string_pretty() + "\n"));
+        let got = read_snapshot_meta(&dir).unwrap();
+        assert_eq!(got.fingerprint, "fp-1");
+        assert_eq!(got.prewarm, Some(pw));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_meta_without_prewarm_stays_readable() {
+        let dir = fake_snapshot_dir(
+            "old",
+            r#"{"version": 2, "fingerprint": "fp-0", "created_epoch": 1, "warm_store": null}"#,
+        );
+        let got = read_snapshot_meta(&dir).unwrap();
+        assert_eq!((got.fingerprint.as_str(), got.prewarm), ("fp-0", None));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
