@@ -234,6 +234,11 @@ pub fn start_unfsd(
 
 /// Start `passt --vhost-user` with verified `passt-2026` flags for external-builder mode
 /// (deterministic static IPv4 `10.77.0.2/24`, gw `10.77.0.1`, loopback mapping, control port forward).
+///
+/// `-i lo` names a template interface. Without one, as in a build's private
+/// namespace that has only `lo`, passt enters local mode and replaces the `-a`
+/// guest address with `169.254.2.1`, so inbound control connections never reach
+/// a cold-booted guest.
 pub fn start_passt_external(
     passt_bin: &str,
     sock_path: &Path,
@@ -246,6 +251,8 @@ pub fn start_passt_external(
         .arg(sock_path)
         .args([
             "-4",
+            "-i",
+            "lo",
             "-a",
             "10.77.0.2",
             "-n",

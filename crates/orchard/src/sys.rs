@@ -4,7 +4,7 @@
 use std::ffi::{c_char, c_int, c_long, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -97,7 +97,13 @@ extern "C" {
     fn _exit(status: c_int) -> !;
     fn statvfs(path: *const c_char, buf: *mut StatVfs) -> c_int;
     fn syscall(num: c_long, ...) -> c_long;
+    fn unshare(flags: c_int) -> c_int;
+    fn getuid() -> u32;
+    fn getgid() -> u32;
 }
+
+const CLONE_NEWUSER: c_int = 0x1000_0000;
+const CLONE_NEWNET: c_int = 0x4000_0000;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SLEEP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -514,8 +520,49 @@ pub fn pick_free_tcp_port() -> io::Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-pub fn port_is_free(port: u16) -> bool {
-    TcpListener::bind(("127.0.0.1", port)).is_ok()
+/// Move this process into a fresh user+net namespace whose only interface is `lo`.
+///
+/// The uid/gid map is the identity, never root: unfsd changes its ownership
+/// semantics when it believes it is root. `lo` is raised here because the
+/// namespace capabilities are dropped at the next `execve`. The kernel rejects
+/// `CLONE_NEWUSER` from a multi-threaded process, so call this before any thread exists.
+pub fn enter_private_netns() -> io::Result<()> {
+    let context = |what: &str, e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
+    let (uid, gid) = unsafe { (getuid(), getgid()) };
+    if unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNET) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(context("unshare(CLONE_NEWUSER|CLONE_NEWNET)", e));
+    }
+    let maps = [
+        ("/proc/self/setgroups", "deny".to_string()),
+        ("/proc/self/uid_map", format!("{uid} {uid} 1")),
+        ("/proc/self/gid_map", format!("{gid} {gid} 1")),
+    ];
+    for (path, content) in maps {
+        fs::write(path, content).map_err(|e| context(&format!("write {path}"), e))?;
+    }
+    set_loopback_up().map_err(|e| context("bring up lo", e))
+}
+
+fn set_loopback_up() -> io::Result<()> {
+    const SIOCGIFFLAGS: u64 = 0x8913;
+    const SIOCSIFFLAGS: u64 = 0x8914;
+    const IFF_UP: u16 = 0x1;
+    const IFNAMSIZ: usize = 16;
+    // `struct ifreq` is 40 bytes on 64-bit Linux; `ifr_flags` follows the name.
+    let mut ifr = [0u8; 40];
+    ifr[..2].copy_from_slice(b"lo");
+    let sock = UdpSocket::bind(("0.0.0.0", 0))?;
+    let fd = sock.as_raw_fd();
+    if unsafe { ioctl(fd, SIOCGIFFLAGS, ifr.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let flags = u16::from_ne_bytes([ifr[IFNAMSIZ], ifr[IFNAMSIZ + 1]]) | IFF_UP;
+    ifr[IFNAMSIZ..IFNAMSIZ + 2].copy_from_slice(&flags.to_ne_bytes());
+    if unsafe { ioctl(fd, SIOCSIFFLAGS, ifr.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn supports_unprivileged_userfaultfd() -> bool {
@@ -659,17 +706,6 @@ mod tests {
     }
 
     #[test]
-    fn tcp_port_helpers_work() {
-        let p = pick_free_tcp_port().unwrap();
-        assert!(p > 0);
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let bound_port = listener.local_addr().unwrap().port();
-        assert!(!port_is_free(bound_port));
-        drop(listener);
-        assert!(port_is_free(bound_port));
-    }
-
-    #[test]
     fn file_lock_shared_and_exclusive() {
         let path = tmp_path("flock.lock");
         {
@@ -760,6 +796,70 @@ mod tests {
 
         let _ = fs::remove_file(&src);
         let _ = fs::remove_file(&arc);
+    }
+
+    extern "C" {
+        fn fork() -> c_int;
+        fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    }
+
+    /// The test harness is multi-threaded, and `unshare(CLONE_NEWUSER)` refuses
+    /// multi-threaded callers; a forked child has a single thread.
+    fn exit_code_in_fork(child: impl FnOnce() -> c_int) -> c_int {
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+        if pid == 0 {
+            // Release fds inherited from concurrently running tests at once: a
+            // fake tool script another test still holds open for writing would
+            // fail its exec with ETXTBSY for as long as this child keeps the fd.
+            const SYS_CLOSE_RANGE: c_long = 436;
+            let all = c_long::from(u32::MAX);
+            unsafe { syscall(SYS_CLOSE_RANGE, 3 as c_long, all, 0 as c_long) };
+            let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(child)).unwrap_or(101);
+            unsafe { _exit(code) }
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status & 0x7f, 0, "child killed by signal");
+        (status >> 8) & 0xff
+    }
+
+    #[test]
+    fn private_netns_keeps_ids_and_lo_but_hides_host_listeners() {
+        let userns = exit_code_in_fork(|| unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNET) });
+        if userns != 0 {
+            eprintln!("skipped: unprivileged user+net namespaces are not available here");
+            return;
+        }
+        let host = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let host_port = host.local_addr().unwrap().port();
+        let ids = unsafe { (getuid(), getgid()) };
+        let code = exit_code_in_fork(|| {
+            if enter_private_netns().is_err() {
+                return 1;
+            }
+            if unsafe { (getuid(), getgid()) } != ids {
+                return 2;
+            }
+            let Ok(inner) = TcpListener::bind(("127.0.0.1", 0)) else {
+                return 3;
+            };
+            let lo_works = inner
+                .local_addr()
+                .and_then(std::net::TcpStream::connect)
+                .is_ok();
+            if !lo_works {
+                return 3;
+            }
+            if std::net::TcpStream::connect(("127.0.0.1", host_port)).is_ok() {
+                return 4;
+            }
+            0
+        });
+        assert_eq!(
+            code, 0,
+            "1=enter failed, 2=ids not identity-mapped, 3=lo unusable, 4=host listener reachable"
+        );
     }
 
     #[test]

@@ -29,6 +29,14 @@ pub const FRAME_DONE: u8 = 0x13;
 pub const FRAME_ERR: u8 = 0x14;
 pub const FRAME_PONG: u8 = 0x15;
 
+/// unfsd NFS and MOUNT ports. A build binds them inside its private network
+/// namespace, so they never collide with another build. The warm snapshot's guest
+/// keeps an NFS mount of these ports, so capture must serve them too.
+const NFS_PORT: u16 = 20490;
+const MOUNT_PORT: u16 = 20491;
+/// Port passt forwards to the guest control agent, inside the build's namespace.
+const CTRL_PORT: u16 = 17777;
+
 #[derive(Debug, Clone)]
 pub struct BuildRequest {
     pub builder: String,
@@ -197,9 +205,6 @@ pub fn cleanup_partial_outputs(req: &BuildRequest) {
 pub struct SnapshotMeta {
     pub fingerprint: String,
     pub created_epoch: u64,
-    pub warm_store_export: Option<String>,
-    pub warm_nfs_port: Option<u16>,
-    pub warm_mount_port: Option<u16>,
 }
 
 pub fn read_snapshot_meta(snapshot_dir: &Path) -> Option<SnapshotMeta> {
@@ -218,20 +223,9 @@ pub fn read_snapshot_meta(snapshot_dir: &Path) -> Option<SnapshotMeta> {
     let val = json::parse(&raw).ok()?;
     let fingerprint = val.get_str("fingerprint")?.to_string();
     let created_epoch = val.get_u64("created_epoch").unwrap_or(0);
-    let (warm_store_export, warm_nfs_port, warm_mount_port) = match val.get("warm_store") {
-        Some(ws) if ws.as_object().is_some() => (
-            ws.get_str("store_export").map(String::from),
-            ws.get_u16("nfs_port"),
-            ws.get_u16("mount_port"),
-        ),
-        _ => (None, None, None),
-    };
     Some(SnapshotMeta {
         fingerprint,
         created_epoch,
-        warm_store_export,
-        warm_nfs_port,
-        warm_mount_port,
     })
 }
 
@@ -568,8 +562,6 @@ fn wait_for_guest_ping(
 fn guest_warm_store(
     ctrl_port: u16,
     framed: bool,
-    nfs_port: u16,
-    mount_port: u16,
     store_export: &str,
     prewarm_path: Option<&str>,
 ) -> Result<(), String> {
@@ -584,7 +576,7 @@ fn guest_warm_store(
         let _ = s.set_nodelay(true);
         let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-        let cmd = format!("FWARM {nfs_port} {mount_port} {store_export}{extra}");
+        let cmd = format!("FWARM {NFS_PORT} {MOUNT_PORT} {store_export}{extra}");
         write_framed_cmd(&mut s, &cmd).map_err(|e| format!("write FWARM failed: {e}"))?;
         loop {
             match read_guest_frame(&mut s) {
@@ -613,7 +605,7 @@ fn guest_warm_store(
             }
         }
     } else {
-        let cmd = format!("WARM {nfs_port} {mount_port} {store_export}{extra}");
+        let cmd = format!("WARM {NFS_PORT} {MOUNT_PORT} {store_export}{extra}");
         let rep = legacy_ctl_exchange(ctrl_port, &cmd, Duration::from_secs(30));
         if rep.as_deref() != Some("WARMED 0") {
             return Err(format!("guest WARM failed: {rep:?}"));
@@ -641,8 +633,6 @@ const MIN_RUN_ACK_WAIT: Duration = Duration::from_secs(30);
 fn trigger_guest_run(
     ctrl_port: u16,
     ch_proc: &mut ManagedChild,
-    nfs_port: u16,
-    mount_port: u16,
     store_export: &str,
     ctrl_export: &str,
     timeout: Duration,
@@ -664,7 +654,7 @@ fn trigger_guest_run(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let args = format!("{epoch} {nfs_port} {mount_port} {store_export} {ctrl_export}");
+    let args = format!("{epoch} {NFS_PORT} {MOUNT_PORT} {store_export} {ctrl_export}");
 
     if framed {
         write_framed_cmd(&mut s, &format!("FRUN {args}"))
@@ -725,6 +715,13 @@ pub fn run_external_build(
     timing_file: Option<&Path>,
     debug: bool,
 ) -> i32 {
+    if let Err(e) = sys::enter_private_netns() {
+        eprintln!(
+            "orchard(ext): cannot isolate the build in a private user+net namespace ({e}); \
+             unprivileged user namespaces must be enabled for the build user"
+        );
+        return 1;
+    }
     sys::install_signal_handlers();
 
     let raw_req = match fs::read_to_string(build_json_path) {
@@ -850,53 +847,6 @@ pub fn run_external_build(
     let real_store_str = real_store.to_string_lossy().into_owned();
     let top_tmp_str = top_tmp.to_string_lossy().into_owned();
 
-    let alloc_ephemeral_nfs_ports = |exclude: Option<u16>| -> Result<(u16, u16), String> {
-        let mut np = sys::pick_free_tcp_port()
-            .map_err(|e| format!("failed to allocate NFS port: {e}"))?;
-        while Some(np) == exclude {
-            np = sys::pick_free_tcp_port()
-                .map_err(|e| format!("failed to allocate NFS port: {e}"))?;
-        }
-        let mut mp = sys::pick_free_tcp_port()
-            .map_err(|e| format!("failed to allocate MOUNT port: {e}"))?;
-        while mp == np || Some(mp) == exclude {
-            mp = sys::pick_free_tcp_port()
-                .map_err(|e| format!("failed to allocate MOUNT port: {e}"))?;
-        }
-        Ok((np, mp))
-    };
-
-    // Pick NFS/MOUNT ports (reusing warm_store ports if store matches and ports are free)
-    let (mut nfs_port, mut mount_port, used_warm_ports) = match &snap_meta {
-        Some(m)
-            if m.warm_store_export.as_deref() == Some(real_store_str.as_str())
-                && m.warm_nfs_port.map(sys::port_is_free).unwrap_or(false)
-                && m.warm_mount_port.map(sys::port_is_free).unwrap_or(false) =>
-        {
-            (m.warm_nfs_port.unwrap(), m.warm_mount_port.unwrap(), true)
-        }
-        _ => match alloc_ephemeral_nfs_ports(None) {
-            Ok((np, mp)) => (np, mp, false),
-            Err(e) => {
-                eprintln!("orchard(ext): {e}");
-                storage::make_writable_and_remove_all(&sock_dir);
-                return 1;
-            }
-        },
-    };
-
-    let mut ctrl_port = match sys::pick_free_tcp_port() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("orchard(ext): failed to allocate control port: {e}");
-            storage::make_writable_and_remove_all(&sock_dir);
-            return 1;
-        }
-    };
-    while ctrl_port == nfs_port || ctrl_port == mount_port {
-        ctrl_port = sys::pick_free_tcp_port().unwrap_or(ctrl_port + 1);
-    }
-
     let cleanup_files = || {
         for p in [&disk_overlay, &exports_file] {
             let _ = fs::remove_file(p);
@@ -917,43 +867,11 @@ pub fn run_external_build(
         &cfg.tools.unfsd,
         &exports_file,
         &exports,
-        nfs_port,
-        mount_port,
+        NFS_PORT,
+        MOUNT_PORT,
         debug,
     ) {
         Ok(p) => p,
-        Err(first_err) if used_warm_ports => {
-            if debug {
-                eprintln!(
-                    "orchard(ext): warm NFS ports ({nfs_port}/{mount_port}) raced ({first_err}); retrying with fresh ephemeral ports"
-                );
-            }
-            let (np, mp) = match alloc_ephemeral_nfs_ports(Some(ctrl_port)) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    eprintln!("orchard(ext): {e}");
-                    cleanup_files();
-                    return 1;
-                }
-            };
-            nfs_port = np;
-            mount_port = mp;
-            match vmm::start_unfsd(
-                &cfg.tools.unfsd,
-                &exports_file,
-                &exports,
-                nfs_port,
-                mount_port,
-                debug,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("orchard(ext): {e}");
-                    cleanup_files();
-                    return 1;
-                }
-            }
-        }
         Err(e) => {
             eprintln!("orchard(ext): {e}");
             cleanup_files();
@@ -961,7 +879,7 @@ pub fn run_external_build(
         }
     };
 
-    let _passt = match vmm::start_passt_external(&cfg.tools.passt, &passt_sock, ctrl_port, debug) {
+    let _passt = match vmm::start_passt_external(&cfg.tools.passt, &passt_sock, CTRL_PORT, debug) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("orchard(ext): {e}");
@@ -1067,10 +985,8 @@ pub fn run_external_build(
         Duration::from_secs(cfg.lifecycle.boot_timeout_sec)
     };
     let session = match trigger_guest_run(
-        ctrl_port,
+        CTRL_PORT,
         &mut ch_proc,
-        nfs_port,
-        mount_port,
         &real_store_str,
         &top_tmp_str,
         run_timeout,
@@ -1349,31 +1265,22 @@ where
         let _passt = vmm::start_passt_external(&cfg.tools.passt, &passt_sock, ctrl_port, debug)?;
 
         let mut _unfsd: Option<ManagedChild> = None;
-        let mut warm_meta_json = JsonValue::Null;
-        let mut warm_cfg: Option<(String, u16, u16)> = None;
+        let mut warm_store_export: Option<String> = None;
 
         if let Some(ws) = warm_store.filter(|s| !s.is_empty()) {
             let real_ws = fs::canonicalize(ws)
                 .map_err(|e| format!("warm_store {ws} not accessible: {e}"))?;
-            let w_nfs = 20490u16;
-            let w_mnt = 20491u16;
             let exports_file = work_dir.join("warm.exports");
             let u = vmm::start_unfsd(
                 &cfg.tools.unfsd,
                 &exports_file,
                 std::slice::from_ref(&real_ws),
-                w_nfs,
-                w_mnt,
+                NFS_PORT,
+                MOUNT_PORT,
                 debug,
             )?;
             _unfsd = Some(u);
-            let real_ws_str = real_ws.to_string_lossy().into_owned();
-            warm_meta_json = JsonValue::object([
-                ("store_export", JsonValue::from(real_ws_str.as_str())),
-                ("nfs_port", JsonValue::from(w_nfs)),
-                ("mount_port", JsonValue::from(w_mnt)),
-            ]);
-            warm_cfg = Some((real_ws_str, w_nfs, w_mnt));
+            warm_store_export = Some(real_ws.to_string_lossy().into_owned());
         }
 
         let mut ch_proc = vmm::start_cloud_hypervisor_cold(
@@ -1405,8 +1312,8 @@ where
             if framed { "framed" } else { "legacy" }
         );
 
-        if let Some((real_ws_str, w_nfs, w_mnt)) = warm_cfg {
-            guest_warm_store(ctrl_port, framed, w_nfs, w_mnt, &real_ws_str, prewarm_path)?;
+        if let Some(real_ws_str) = &warm_store_export {
+            guest_warm_store(ctrl_port, framed, real_ws_str, prewarm_path)?;
             // Final sync PING after warm mount
             let _ = wait_for_guest_ping(ctrl_port, &mut ch_proc, Duration::from_secs(5))?;
             eprintln!("orchard(snap): pre-mounted & warmed /nix/store ({real_ws_str})");
@@ -1432,7 +1339,12 @@ where
             ("version", JsonValue::from(2)),
             ("fingerprint", JsonValue::from(fp.as_str())),
             ("created_epoch", JsonValue::from(epoch)),
-            ("warm_store", warm_meta_json),
+            (
+                "warm_store",
+                warm_store_export.as_deref().map_or(JsonValue::Null, |ws| {
+                    JsonValue::object([("store_export", JsonValue::from(ws))])
+                }),
+            ),
         ]);
         fs::write(tmp_snap.join("meta.json"), meta.to_string_pretty() + "\n")
             .map_err(|e| format!("failed to write meta.json: {e}"))?;
@@ -1559,7 +1471,7 @@ mod tests {
         let mut sleeper = Command::new("sleep");
         sleeper.arg("30");
         let mut ch = ManagedChild::spawn(sleeper, "fake-ch").unwrap();
-        let res = trigger_guest_run(port, &mut ch, 1, 2, "/s", "/c", Duration::from_secs(20));
+        let res = trigger_guest_run(port, &mut ch, "/s", "/c", Duration::from_secs(20));
         assert!(matches!(res, Ok(GuestSession::Framed(_))), "handshake failed: {:?}", res.err());
         guest.join().unwrap();
     }
