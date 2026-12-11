@@ -201,6 +201,11 @@
           printf '%s\n' '${eval.config.nix.settings.external-builders}' | grep -q '"aarch64-darwin"'
           printf '%s\n' '${eval.config.nix.settings.external-builders}' | grep -q 'external-build'
           printf '%s\n' '${eval.config.nix.settings.external-builders}' | grep -q '/etc/nix-orchard/config.json'
+          # Nix runs external builders as nixbldN keeping only its supplementary
+          # groups; every build user must reach the 0660 socket and 0750 stateDir
+          ${nixpkgs.lib.concatMapStrings (n: ''
+            printf '%s\n' ${nixpkgs.lib.escapeShellArg (toString eval.config.users.users."nixbld${toString n}".extraGroups)} | grep -qw nix-orchard
+          '') (nixpkgs.lib.range 1 eval.config.nix.nrBuildUsers)}
         '');
 
         # Verify fallback qemu backend + overlay + autoRegisterBuildMachine

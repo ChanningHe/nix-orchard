@@ -608,6 +608,10 @@ in
         message = "services.nix-orchard.networking.tapInterface must be non-empty when networking.mode = 'tap'.";
       }
       {
+        assertion = cfg.mode != "external-builder" || !(config.nix.settings.auto-allocate-uids or false);
+        message = "services.nix-orchard.mode = 'external-builder' is incompatible with nix.settings.auto-allocate-uids: dynamically allocated build uids get no supplementary groups, so the external builder cannot reach the nix-orchard control socket.";
+      }
+      {
         assertion = cfg.mode != "external-builder" || cfg.backend == "cloud-hypervisor";
         message = "services.nix-orchard.mode = 'external-builder' requires backend = 'cloud-hypervisor'.";
       }
@@ -627,12 +631,24 @@ in
       ++ lib.optional (cfg.kernelCollection.url != null && cfg.kernelCollection.sha256 == null)
         "services.nix-orchard.kernelCollection.url is set without sha256; integrity verification is disabled.";
 
-    users.users.nix-orchard = {
-      isSystemUser = true;
-      group = "nix-orchard";
-      home = cfg.stateDir;
-      description = "nix-orchard headless macOS builder daemon";
-    };
+    users.users = lib.mkMerge [
+      {
+        nix-orchard = {
+          isSystemUser = true;
+          group = "nix-orchard";
+          home = cfg.stateDir;
+          description = "nix-orchard headless macOS builder daemon";
+        };
+      }
+      # Nix execs `external-builders` as the allocated build user (nixbldN) and
+      # keeps only that user's supplementary groups. Membership grants the 0660
+      # control socket and read-only access to the 0750 stateDir.
+      (lib.mkIf (cfg.mode == "external-builder") (
+        lib.genAttrs
+          (map (n: "nixbld${toString n}") (lib.range 1 config.nix.nrBuildUsers))
+          (_: { extraGroups = [ "nix-orchard" ]; })
+      ))
+    ];
     users.groups.nix-orchard = { };
 
     environment.etc."nix-orchard/config.json".source = configFile;

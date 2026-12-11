@@ -110,6 +110,7 @@ Used when `mode = "external-builder"` and `diskImage = null`:
 - **Secrets:** Files referenced by `diskImage.headersFile`, `kernelCollection.headersFile`, or `ssh.privateKeyFile` (e.g. agenix / sops-nix) must be readable by `nix-orchard` (`owner = "nix-orchard"` or `group = "nix-orchard"` with `0440`).
 - **Local files:** Any local `diskImage.path`, `kernelCollection.path`, or `provisioning.ipswPath` must be readable by `nix-orchard`.
 - **CLI access:** `/run/nix-orchard/control.sock` has permissions `0660` (`nix-orchard:nix-orchard`). Run daemon-control commands (`orchard status`, `snapshot`, `sleep`) with `sudo`, or add your user to `users.groups.nix-orchard.members`.
+- **Build-user access:** Nix runs `external-builders` as the allocated build user (`nixbld1..N`) with only that user's supplementary groups, so in `external-builder` mode the module adds every `nixbldN` to the `nix-orchard` group (control socket + read-only `stateDir`). `nix.settings.auto-allocate-uids` is rejected by an assertion: dynamically allocated uids get no supplementary groups.
 
 ## Advanced Memory Tuning (`advanced.*`)
 
