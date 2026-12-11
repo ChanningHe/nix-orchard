@@ -154,8 +154,9 @@ let
 
     /bin/rewrite-dyld-cache --check-consistency "$DSC_DIR" "$DSC_MAIN" /dst \
       || fail "dyld shared cache does not match /usr/lib/dyld; refusing to install it"
-    mv /dst/usr/lib/system/libdispatch.dylib /dst/usr/lib/system/libdispatch.dylib.orchard-orig \
-      || fail "rename libdispatch.dylib failed"
+    # Keep /usr/lib/system/libdispatch.dylib on disk: it is the same build as the
+    # cache copy, so dyld still binds the cache version, and it is the only
+    # fallback initproc has if dyld ever rejects the cache.
     chmod 0644 "$DSC_DIR"/* || fail "chmod dyld shared cache failed"
     stage_done check_dsc
 
@@ -209,7 +210,7 @@ pkgs.runCommand "orchard-provision-initrd.cpio.gz" {
   cp "${pkgs.pkgsStatic.busybox}/bin/busybox" "$ROOT/bin/busybox"
   chmod 0755 "$ROOT/bin/busybox"
   for cmd in sh insmod mount umount cp mkdir chown chmod sync ls cat echo dmesg \
-             tail sleep poweroff rm test printf kill mv du cut; do
+             tail sleep poweroff rm test printf kill du cut; do
     ln -s busybox "$ROOT/bin/$cmd"
   done
 
