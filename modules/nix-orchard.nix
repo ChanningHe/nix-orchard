@@ -69,10 +69,16 @@ let
   xnuRamMiB = if cfg.advanced.xnuRamMiB != null then cfg.advanced.xnuRamMiB else (cfg.memoryGiB * 1024);
   fkiReserveMiB = if cfg.advanced.fkiReserveMiB != null then cfg.advanced.fkiReserveMiB else (xnuRamMiB + 512);
   cmaMiB = if cfg.advanced.cmaMiB != null then cfg.advanced.cmaMiB else (fkiReserveMiB + 512);
+  # Mirrors Resources::min_vm_memory_mib (config.rs). With CMA pinned at 4G, guest
+  # Linux keeps 1G..4G; arm64 allocates the memmap (~RAM/64), initrd and FDT
+  # top-down *before* reserving CMA, so headroom above the window scales with RAM.
+  minVmMemoryMiB =
+    if cmaMiB >= 2560 then
+      let low = cmaMiB + 3072; in low + 512 + low / 32
+    else cmaMiB + 2048;
   vmMemoryMiB =
     if cfg.advanced.vmMemoryMiB != null then cfg.advanced.vmMemoryMiB
-    else if cmaMiB >= 2560 then (cmaMiB + 3328) # 3 GiB (1G..4G) for guest Linux + CMA@4G + 256 MiB headroom
-    else (cmaMiB + 2048);
+    else minVmMemoryMiB;
 
   effectiveSshKey =
     if cfg.ssh.privateKeyFile != null then cfg.ssh.privateKeyFile
@@ -600,8 +606,8 @@ in
         message = "services.nix-orchard: memory hierarchy must satisfy vmMemoryMiB > cmaMiB > fkiReserveMiB > xnuRamMiB.";
       }
       {
-        assertion = cmaMiB < 2560 || vmMemoryMiB >= cmaMiB + 3072;
-        message = "services.nix-orchard: with cmaMiB >= 2560 (placed at 4G+), vmMemoryMiB (${toString vmMemoryMiB}) must be >= cmaMiB + 3072 (${toString (cmaMiB + 3072)}).";
+        assertion = cmaMiB < 2560 || vmMemoryMiB >= minVmMemoryMiB;
+        message = "services.nix-orchard: with cmaMiB >= 2560 (placed at 4G+), vmMemoryMiB (${toString vmMemoryMiB}) must be >= ${toString minVmMemoryMiB} (guest memmap/initrd are allocated above the CMA window before it is reserved).";
       }
       {
         assertion = cfg.networking.mode != "tap" || cfg.networking.tapInterface != "";

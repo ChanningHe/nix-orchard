@@ -722,7 +722,7 @@ mod tests {
               "resources": {
                 "cpus": 4,
                 "vm_vcpus": 6,
-                "vm_memory_mib": 8192,
+                "vm_memory_mib": 8448,
                 "cma_mib": 4608,
                 "fki_reserve_mib": 4096,
                 "xnu_ram_mib": 3584,

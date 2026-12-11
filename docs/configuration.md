@@ -120,7 +120,7 @@ By default, memory pools are computed automatically from `cpus` and `memoryGiB`:
 - `xnuRamMiB = memoryGiB * 1024`
 - `fkiReserveMiB = xnuRamMiB + 512`
 - `cmaMiB = fkiReserveMiB + 512`
-- `vmMemoryMiB = cmaMiB + 3328` (when `cmaMiB >= 2560`, reserving 1–4 GiB for guest Linux with CMA at 4 GiB+) or `cmaMiB + 2048`
+- `vmMemoryMiB = low + 512 + low / 32` with `low = cmaMiB + 3072` (when `cmaMiB >= 2560`: guest Linux keeps 1–4 GiB, CMA sits at 4 GiB+, and the headroom above it scales with RAM because arm64 allocates the memmap (~RAM/64), initrd and FDT top-down before reserving CMA), otherwise `cmaMiB + 2048`
 
 Override any of these individually under `services.nix-orchard.advanced.{vmVcpus,vmMemoryMiB,cmaMiB,fkiReserveMiB,xnuRamMiB}`. The module enforces `vmVcpus > cpus` and `vmMemoryMiB > cmaMiB > fkiReserveMiB > xnuRamMiB` at evaluation time.
 

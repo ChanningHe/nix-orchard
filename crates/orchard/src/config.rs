@@ -170,9 +170,31 @@ pub struct Resources {
     pub boot_args: String,
 }
 
+/// CMA pools at least this large are pinned at 4 GiB (`cma=<n>M@4G`).
+const CMA_AT_4G_MIN_MIB: u32 = 2560;
+/// Guest Linux RAM kept below the 4 GiB CMA base (1 GiB..4 GiB).
+const GUEST_LOW_MIB: u32 = 3072;
+/// Fixed slack above the CMA window for initrd, FDT and early allocations.
+const CMA_TOP_SLACK_MIB: u32 = 512;
+
 impl Resources {
+    /// Smallest VM RAM that lets the guest reserve `cma=<cma>M@4G`.
+    ///
+    /// arm64 `bootmem_init()` runs `sparse_init()` before `dma_contiguous_reserve()`,
+    /// and memblock allocates top-down: the memmap (~RAM/64), initrd and FDT land
+    /// above the CMA window first. A fixed headroom therefore fails as RAM grows
+    /// (256 MiB broke at 16 GiB); `low / 32` covers the memmap with 2x margin.
+    pub fn min_vm_memory_mib(cma_mib: u32) -> u32 {
+        if cma_mib >= CMA_AT_4G_MIN_MIB {
+            let low = cma_mib + GUEST_LOW_MIB;
+            low + CMA_TOP_SLACK_MIB + low / 32
+        } else {
+            cma_mib + 2048
+        }
+    }
+
     pub fn cma_kernel_arg(&self) -> String {
-        if self.cma_mib >= 2560 {
+        if self.cma_mib >= CMA_AT_4G_MIN_MIB {
             format!("cma={}M@4G", self.cma_mib)
         } else {
             format!("cma={}M", self.cma_mib)
@@ -470,11 +492,9 @@ impl Config {
         let xnu_ram_mib = res.get_u32("xnu_ram_mib").unwrap_or(8192);
         let fki_reserve_mib = res.get_u32("fki_reserve_mib").unwrap_or(xnu_ram_mib + 512);
         let cma_mib = res.get_u32("cma_mib").unwrap_or(fki_reserve_mib + 512);
-        let vm_memory_mib = res.get_u32("vm_memory_mib").unwrap_or(if cma_mib >= 2560 {
-            cma_mib + 3328
-        } else {
-            cma_mib + 2048
-        });
+        let vm_memory_mib = res
+            .get_u32("vm_memory_mib")
+            .unwrap_or_else(|| Resources::min_vm_memory_mib(cma_mib));
         let default_boot_args = if mode == Mode::ExternalBuilder {
             "amfi_get_out_of_my_way=1 cs_enforcement_disable=1 lp-sip0=2050"
         } else {
@@ -658,12 +678,12 @@ impl Config {
                     .into(),
             );
         }
-        if self.resources.cma_mib >= 2560 && self.resources.vm_memory_mib < self.resources.cma_mib + 3072
-        {
+        let min_vm = Resources::min_vm_memory_mib(self.resources.cma_mib);
+        if self.resources.cma_mib >= CMA_AT_4G_MIN_MIB && self.resources.vm_memory_mib < min_vm {
             return Err(format!(
-                "with cma_mib >= 2560 (@4G), vm_memory_mib ({}) must be >= cma_mib + 3072 ({})",
-                self.resources.vm_memory_mib,
-                self.resources.cma_mib + 3072
+                "with cma_mib >= {CMA_AT_4G_MIN_MIB} (@4G), vm_memory_mib ({}) must be >= {min_vm} \
+                 (guest memmap/initrd are allocated above the CMA window before it is reserved)",
+                self.resources.vm_memory_mib
             ));
         }
         if self.mode == Mode::ExternalBuilder && self.backend != Backend::CloudHypervisor {
@@ -779,6 +799,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn min_vm_memory_scales_headroom_above_cma_window() {
+        // memoryGiB = 12 defaults: cma 13312 -> 17408 (16640 = old +3328 failed in-guest)
+        assert_eq!(Resources::min_vm_memory_mib(13312), 17408);
+        assert_eq!(Resources::min_vm_memory_mib(9216), 13184);
+        assert_eq!(Resources::min_vm_memory_mib(2048), 4096);
+        let base = 13312 + 3072;
+        for cma in [4096u32, 13312, 32768, 65536] {
+            let headroom = Resources::min_vm_memory_mib(cma) - (cma + 3072);
+            let memmap = (cma + 3072) / 64;
+            assert!(headroom >= 2 * memmap + 512, "cma={cma} headroom={headroom}");
+        }
+        assert!(Resources::min_vm_memory_mib(13312) > base + 256);
+    }
+
+    #[test]
+    fn rejects_vm_memory_too_small_for_cma_at_4g() {
+        let cfg = |vm: u32| {
+            format!(
+                r#"{{"mode":"external-builder","backend":"cloud-hypervisor",
+                    "disk_image":"/tmp/d.img","kernel_collection":"/tmp/kc.bin",
+                    "root_uuid":"11111111-2222-3333-4444-555555555555",
+                    "tools":{{"guest_kernel":"/k","guest_base_initrd":"/i"}},
+                    "resources":{{"cpus":8,"vm_vcpus":10,"vm_memory_mib":{vm},
+                    "cma_mib":13312,"fki_reserve_mib":12800,"xnu_ram_mib":12288}}}}"#
+            )
+        };
+        let err = Config::from_json_str(&cfg(16640))
+            .and_then(|c| c.validate())
+            .unwrap_err();
+        assert!(err.contains("must be >= 17408"), "{err}");
+        Config::from_json_str(&cfg(17408)).and_then(|c| c.validate()).unwrap();
+    }
+
+    #[test]
     fn parses_external_builder_config() {
         let json_cfg = r#"{
           "version": 1,
@@ -791,7 +845,7 @@ mod tests {
           "resources": {
             "cpus": 4,
             "vm_vcpus": 6,
-            "vm_memory_mib": 8192,
+            "vm_memory_mib": 8448,
             "cma_mib": 4608,
             "fki_reserve_mib": 4096,
             "xnu_ram_mib": 3584,

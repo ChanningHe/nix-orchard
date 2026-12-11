@@ -607,6 +607,17 @@ enum GuestSession {
     Legacy(TcpStream),
 }
 
+/// Floor for waiting on the RUN acknowledgement once the agent answered PING.
+const MIN_RUN_ACK_WAIT: Duration = Duration::from_secs(30);
+
+/// Start the build in the guest.
+///
+/// `FRUN`/`RUN` is not idempotent: the guest replies OK, closes its listener and
+/// streams the build over that one connection. Readiness is therefore proven
+/// with the idempotent PING first, and the run command is sent exactly once,
+/// waiting for its OK for the whole remaining deadline. A cold-booting guest
+/// can take seconds to answer; abandoning the connection would orphan a build
+/// that is already running.
 fn trigger_guest_run(
     ctrl_port: u16,
     ch_proc: &mut ManagedChild,
@@ -617,78 +628,56 @@ fn trigger_guest_run(
     timeout: Duration,
 ) -> Result<GuestSession, String> {
     let deadline = Instant::now() + timeout;
+    let framed = wait_for_guest_ping(ctrl_port, ch_proc, timeout)?;
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(MIN_RUN_ACK_WAIT);
+
     let addr = SocketAddr::from(([127, 0, 0, 1], ctrl_port));
-    let mut try_framed = true;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect for guest RUN failed: {e}"))?;
+    let _ = s.set_nodelay(true);
+    let _ = s.set_read_timeout(Some(remaining));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
 
-    while Instant::now() < deadline {
-        if sys::shutdown_requested() {
-            return Err("interrupted before guest RUN handshake".into());
-        }
-        if let Ok(Some(st)) = ch_proc.try_wait() {
-            return Err(format!(
-                "cloud-hypervisor exited before RUN handshake ({st})"
-            ));
-        }
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let args = format!("{epoch} {nfs_port} {mount_port} {store_export} {ctrl_export}");
 
-        let epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        if try_framed {
-            if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
-                let _ = s.set_nodelay(true);
-                let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
-                let _ = s.set_write_timeout(Some(Duration::from_millis(1500)));
-                let cmd = format!("FRUN {epoch} {nfs_port} {mount_port} {store_export} {ctrl_export}");
-                if write_framed_cmd(&mut s, &cmd).is_ok() {
-                    match read_guest_frame(&mut s) {
-                        Ok(Some((FRAME_OK, _))) => {
-                            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                            return Ok(GuestSession::Framed(s));
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                            // Legacy text-only orchard-ext-ctl replied with ASCII (e.g. "ERR unknown command\n")
-                            try_framed = false;
-                        }
-                        _ => {}
-                    }
-                }
+    if framed {
+        write_framed_cmd(&mut s, &format!("FRUN {args}"))
+            .map_err(|e| format!("write FRUN failed: {e}"))?;
+        return match read_guest_frame(&mut s) {
+            Ok(Some((FRAME_OK, _))) => {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                Ok(GuestSession::Framed(s))
             }
-        }
-
-        if !try_framed {
-            if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
-                let _ = s.set_nodelay(true);
-                let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
-                let _ = s.set_write_timeout(Some(Duration::from_millis(1500)));
-                let cmd = format!("RUN {epoch} {nfs_port} {mount_port} {store_export} {ctrl_export}\n");
-                if s.write_all(cmd.as_bytes()).is_ok() {
-                    let mut buf = Vec::with_capacity(64);
-                    let mut b = [0u8; 1];
-                    while buf.len() < 128 {
-                        match s.read(&mut b) {
-                            Ok(1) => {
-                                if b[0] == b'\n' {
-                                    break;
-                                }
-                                buf.push(b[0]);
-                            }
-                            _ => break,
-                        }
-                    }
-                    if String::from_utf8_lossy(&buf).trim() == "OK" {
-                        let _ = s.set_nonblocking(true);
-                        return Ok(GuestSession::Legacy(s));
-                    }
-                }
-            }
-        }
-
-        thread::sleep(Duration::from_millis(50));
+            other => Err(format!("guest did not acknowledge FRUN: {other:?}")),
+        };
     }
 
-    Err("timed out waiting for guest orchard-ext-ctl RUN/OK handshake".into())
+    s.write_all(format!("RUN {args}\n").as_bytes())
+        .map_err(|e| format!("write RUN failed: {e}"))?;
+    let mut buf = Vec::with_capacity(64);
+    let mut b = [0u8; 1];
+    while buf.len() < 128 {
+        match s.read(&mut b) {
+            Ok(1) if b[0] == b'\n' => break,
+            Ok(1) => buf.push(b[0]),
+            Ok(_) => break,
+            Err(e) => return Err(format!("guest did not acknowledge RUN: {e}")),
+        }
+    }
+    if String::from_utf8_lossy(&buf).trim() != "OK" {
+        return Err(format!(
+            "guest did not acknowledge RUN: {:?}",
+            String::from_utf8_lossy(&buf)
+        ));
+    }
+    let _ = s.set_nonblocking(true);
+    Ok(GuestSession::Legacy(s))
 }
 
 fn flush_build_log_file(build_log_file: &Path, log_pos: &mut u64) {
@@ -1055,7 +1044,7 @@ pub fn run_external_build(
     let run_timeout = if use_snapshot {
         Duration::from_secs(15)
     } else {
-        Duration::from_secs(90)
+        Duration::from_secs(cfg.lifecycle.boot_timeout_sec)
     };
     let session = match trigger_guest_run(
         ctrl_port,
@@ -1490,6 +1479,50 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    /// Fake orchard-ext-ctl mirroring the real agent: FPING -> PONG and keep
+    /// listening; FRUN -> (slow) OK, then close the listener for good.
+    fn spawn_fake_guest(ok_delay: Duration) -> (u16, thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut c = conn.unwrap();
+                let mut hdr = [0u8; 5];
+                c.read_exact(&mut hdr).unwrap();
+                let mut cmd = vec![0u8; u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize];
+                c.read_exact(&mut cmd).unwrap();
+                let cmd = String::from_utf8(cmd).unwrap();
+                let reply = |c: &mut std::net::TcpStream, t: u8| {
+                    c.write_all(&[t, 0, 0, 0, 0]).unwrap();
+                };
+                if cmd.starts_with("FPING") {
+                    reply(&mut c, FRAME_PONG);
+                    continue;
+                }
+                assert!(cmd.starts_with("FRUN "), "unexpected command {cmd}");
+                thread::sleep(ok_delay);
+                reply(&mut c, FRAME_OK);
+                // Guest closes its listener after OK; build streams over `c`.
+                drop(listener);
+                thread::sleep(Duration::from_millis(200));
+                return;
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn trigger_guest_run_tolerates_slow_ack_without_reconnecting() {
+        let (port, guest) = spawn_fake_guest(Duration::from_millis(2500));
+        let mut sleeper = Command::new("sleep");
+        sleeper.arg("30");
+        let mut ch = ManagedChild::spawn(sleeper, "fake-ch").unwrap();
+        let res = trigger_guest_run(port, &mut ch, 1, 2, "/s", "/c", Duration::from_secs(20));
+        assert!(matches!(res, Ok(GuestSession::Framed(_))), "handshake failed: {:?}", res.err());
+        guest.join().unwrap();
+    }
 
     #[test]
     fn validates_request_and_generates_run_script() {

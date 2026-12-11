@@ -196,6 +196,8 @@
         } (eval: cfgJson: ''
           grep -q '"mode": "external-builder"' "$out"
           grep -q '"max_concurrent_vms": 3' "$out"
+          # Module sizing must equal Resources::min_vm_memory_mib (memoryGiB=8 -> cma 9216)
+          grep -q '"vm_memory_mib": 13184' "${cfgJson}"
           # Explicit diskImage must not pull ipsw/provision-initrd into closure
           ! grep -q 'orchard-provision-initrd' "${cfgJson}"
           printf '%s\n' '${eval.config.nix.settings.external-builders}' | grep -q '"aarch64-darwin"'
@@ -436,7 +438,7 @@
             "resources": {
               "cpus": 4,
               "vm_vcpus": 6,
-              "vm_memory_mib": 8192,
+              "vm_memory_mib": 8448,
               "cma_mib": 4608,
               "fki_reserve_mib": 4096,
               "xnu_ram_mib": 3584,
