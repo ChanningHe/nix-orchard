@@ -1,7 +1,7 @@
 //! Minimal Linux `aarch64` syscall wrappers, process lifecycle helpers,
 //! `flock` RAII locks, `sd_notify`, and pure-Rust `newc` cpio writer.
 
-use std::ffi::{c_char, c_int, CString};
+use std::ffi::{c_char, c_int, c_long, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -96,6 +96,7 @@ extern "C" {
     fn sigaction(signum: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
     fn _exit(status: c_int) -> !;
     fn statvfs(path: *const c_char, buf: *mut StatVfs) -> c_int;
+    fn syscall(num: c_long, ...) -> c_long;
 }
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -134,6 +135,77 @@ pub fn shutdown_requested() -> bool {
 
 pub fn take_sleep_requested() -> bool {
     SLEEP_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// Linux `struct sched_attr` (`SCHED_ATTR_SIZE_VER1`, 56 bytes).
+#[repr(C)]
+#[derive(Default)]
+struct SchedAttr {
+    size: u32,
+    sched_policy: u32,
+    sched_flags: u64,
+    sched_nice: i32,
+    sched_priority: u32,
+    sched_runtime: u64,
+    sched_deadline: u64,
+    sched_period: u64,
+    sched_util_min: u32,
+    sched_util_max: u32,
+}
+
+#[cfg(target_arch = "aarch64")]
+const SYS_SCHED_SETATTR: c_long = 274;
+#[cfg(target_arch = "aarch64")]
+const SYS_SCHED_GETATTR: c_long = 275;
+#[cfg(target_arch = "x86_64")]
+const SYS_SCHED_SETATTR: c_long = 314;
+#[cfg(target_arch = "x86_64")]
+const SYS_SCHED_GETATTR: c_long = 315;
+
+const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
+const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
+const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+pub const UCLAMP_MAX: u32 = 1024;
+
+/// Raise the calling thread's `uclamp.min` to the maximum, keeping its policy.
+/// vCPU threads idle between short bursts, so `schedutil` would otherwise keep
+/// their cores near the minimum frequency. Async-signal-safe (`pre_exec`).
+pub fn set_self_uclamp_min_max() -> io::Result<()> {
+    let attr = SchedAttr {
+        size: std::mem::size_of::<SchedAttr>() as u32,
+        sched_flags: SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN,
+        sched_util_min: UCLAMP_MAX,
+        ..SchedAttr::default()
+    };
+    let rc = unsafe {
+        syscall(
+            SYS_SCHED_SETATTR,
+            0 as c_long,
+            &attr as *const SchedAttr,
+            0 as c_long,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn uclamp_min_of(pid: i32) -> io::Result<u32> {
+    let mut attr = SchedAttr::default();
+    let rc = unsafe {
+        syscall(
+            SYS_SCHED_GETATTR,
+            pid as c_long,
+            &mut attr as *mut SchedAttr,
+            std::mem::size_of::<SchedAttr>() as c_long,
+            0 as c_long,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(attr.sched_util_min)
 }
 
 pub fn current_pid() -> i32 {

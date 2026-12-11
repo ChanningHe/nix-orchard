@@ -10,10 +10,24 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::FileTypeExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static UCLAMP_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn warn_once_if_unclamped(pid: i32, label: &str) {
+    let state = sys::uclamp_min_of(pid);
+    if matches!(state, Ok(sys::UCLAMP_MAX)) || UCLAMP_WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    eprintln!(
+        "orchard: WARN: uclamp.min not raised for {label} ({state:?}); the guest will run at the host's idle CPU frequency"
+    );
+}
 
 /// Child process owning its own session/process group (`setsid`) and bound to
 /// parent death (`PR_SET_PDEATHSIG = SIGKILL`). Terminates its entire process
@@ -29,8 +43,17 @@ impl ManagedChild {
     pub fn spawn(mut cmd: Command, label: impl Into<String>) -> io::Result<Self> {
         let label = label.into();
         sys::configure_child_isolation(&mut cmd, true);
+        // A kernel without uclamp must still run VMs (slower); the parent
+        // reports it below, since pre_exec cannot log.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = sys::set_self_uclamp_min_max();
+                Ok(())
+            });
+        }
         let child = cmd.spawn()?;
         let pgid = child.id() as i32;
+        warn_once_if_unclamped(pgid, &label);
         Ok(Self {
             child,
             pgid,
@@ -755,6 +778,18 @@ mod tests {
         let b64_cmd = build_guest_cmdline(&cfg_special, true).unwrap();
         assert!(b64_cmd.contains("orchard.bootargs_b64="));
         assert!(!b64_cmd.contains("orchard.bootargs="));
+    }
+
+    #[test]
+    fn managed_child_runs_with_max_uclamp_min() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = ManagedChild::spawn(cmd, "test-uclamp").unwrap();
+        let pid = child.pid() as i32;
+        assert_eq!(sys::uclamp_min_of(pid).unwrap(), sys::UCLAMP_MAX);
     }
 
     #[test]
