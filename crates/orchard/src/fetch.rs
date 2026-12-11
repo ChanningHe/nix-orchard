@@ -272,6 +272,49 @@ fn detect_compression(spec: &ArtifactSpec, name_hint: &str) -> Compression {
     }
 }
 
+/// Identify the compression of an on-disk file by its magic bytes.
+/// Used where the file name carries no hint (e.g. `*.download.part`).
+fn sniff_compression(path: &Path) -> Compression {
+    let mut head = [0u8; 6];
+    let n = File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    let head = &head[..n];
+    if head.starts_with(&[0x1f, 0x8b]) {
+        Compression::Gzip
+    } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
+        Compression::Xz
+    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        Compression::Zstd
+    } else if head.starts_with(b"BZh") {
+        Compression::Bzip2
+    } else {
+        Compression::None
+    }
+}
+
+/// Absolute decompressor from `ToolPaths`; `None` for uncompressed input.
+fn decompressor(comp: Compression, tools: &ToolPaths) -> Option<&str> {
+    match comp {
+        Compression::Zstd => Some(&tools.zstd),
+        Compression::Xz => Some(&tools.xz),
+        Compression::Gzip => Some(&tools.gzip),
+        Compression::Bzip2 => Some(&tools.bzip2),
+        Compression::None | Compression::Auto => None,
+    }
+}
+
+/// `tar -xOf <src> <member>` with the decompressor pinned explicitly.
+/// Without this, GNU tar auto-detects the format and execs e.g. `gzip` from
+/// `$PATH`, which the systemd unit does not provide.
+fn tar_extract_cmd(tools: &ToolPaths, comp: Compression, src: &Path, member: &str) -> Command {
+    let mut cmd = Command::new(&tools.tar);
+    if let Some(bin) = decompressor(comp, tools) {
+        cmd.arg(format!("--use-compress-program={bin}"));
+    }
+    cmd.arg("-xOf").arg(src).arg(member);
+    sys::configure_child_isolation(&mut cmd, false);
+    cmd
+}
+
 fn unpack_to_dest(
     src: &Path,
     dest: &Path,
@@ -296,13 +339,12 @@ fn unpack_to_dest(
                 .truncate(true)
                 .open(&tmp_out)
                 .map_err(|e| format!("create {}: {e}", tmp_out.display()))?;
-            let mut cmd = Command::new(&tools.tar);
-            cmd.arg("-xOf")
-                .arg(src)
-                .arg(member)
-                .stdout(Stdio::from(out_file));
-            sys::configure_child_isolation(&mut cmd, false);
-            let status = cmd
+            let comp = match spec.compression {
+                Compression::Auto => sniff_compression(src),
+                explicit => explicit,
+            };
+            let status = tar_extract_cmd(tools, comp, src, member)
+                .stdout(Stdio::from(out_file))
                 .status()
                 .map_err(|e| format!("failed to run {}: {e}", tools.tar))?;
             if !status.success() {
@@ -325,14 +367,12 @@ fn unpack_to_dest(
                     .truncate(true)
                     .open(&kit_tmp)
                 {
-                    let mut kcmd = Command::new(&tools.tar);
-                    kcmd.arg("-xOf")
-                        .arg(src)
-                        .arg(&kit_member)
+                    let ok = tar_extract_cmd(tools, comp, src, &kit_member)
                         .stdout(Stdio::from(kf))
-                        .stderr(Stdio::null());
-                    sys::configure_child_isolation(&mut kcmd, false);
-                    let ok = kcmd.status().map(|s| s.success()).unwrap_or(false);
+                        .stderr(Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
                     if ok && fs::metadata(&kit_tmp).map(|m| m.len() > 2).unwrap_or(false) {
                         let _ = fs::set_permissions(&kit_tmp, fs::Permissions::from_mode(0o644));
                         let _ = fs::rename(&kit_tmp, &kit_dest);
@@ -343,19 +383,12 @@ fn unpack_to_dest(
             }
         } else {
             let comp = detect_compression(spec, name_hint);
-            match comp {
-                Compression::None | Compression::Auto => {
+            match decompressor(comp, tools) {
+                None => {
                     storage::clone_disk_cow(src, &tmp_out)
                         .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), tmp_out.display()))?;
                 }
-                Compression::Zstd | Compression::Xz | Compression::Gzip | Compression::Bzip2 => {
-                    let bin = match comp {
-                        Compression::Zstd => &tools.zstd,
-                        Compression::Xz => &tools.xz,
-                        Compression::Gzip => &tools.gzip,
-                        Compression::Bzip2 => &tools.bzip2,
-                        _ => unreachable!(),
-                    };
+                Some(bin) => {
                     eprintln!("orchard(fetch): decompressing ({}) -> {}", comp.as_str(), dest.display());
                     let out_file = OpenOptions::new()
                         .write(true)
@@ -582,6 +615,116 @@ pub fn fetch_all_artifacts(cfg: &Config, force: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn test_tools() -> ToolPaths {
+        ToolPaths {
+            cloud_hypervisor: "cloud-hypervisor".into(),
+            passt: "passt".into(),
+            unfsd: "unfsd".into(),
+            qemu: "qemu-system-aarch64".into(),
+            ssh: "ssh".into(),
+            ssh_keygen: "ssh-keygen".into(),
+            nix: "nix".into(),
+            curl: "curl".into(),
+            tar: "tar".into(),
+            zstd: "zstd".into(),
+            xz: "xz".into(),
+            gzip: "gzip".into(),
+            bzip2: "bzip2".into(),
+            ipsw: "ipsw".into(),
+            sgdisk: "sgdisk".into(),
+            guest_kernel: PathBuf::new(),
+            guest_base_initrd: PathBuf::new(),
+            provision_initrd: PathBuf::new(),
+        }
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("orchard-{tag}-{}-{nanos}", sys::current_pid()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sniff_compression_detects_magic_bytes() {
+        let dir = unique_test_dir("sniff");
+        let cases: [(&[u8], Compression); 5] = [
+            (&[0x1f, 0x8b, 0x08, 0x00], Compression::Gzip),
+            (&[0xfd, b'7', b'z', b'X', b'Z', 0x00], Compression::Xz),
+            (&[0x28, 0xb5, 0x2f, 0xfd, 0x00], Compression::Zstd),
+            (b"BZh91AY", Compression::Bzip2),
+            (b"plain tar bytes", Compression::None),
+        ];
+        for (i, (bytes, want)) in cases.iter().enumerate() {
+            let f = dir.join(format!("f{i}"));
+            fs::write(&f, bytes).unwrap();
+            assert_eq!(sniff_compression(&f), *want, "case {i}");
+        }
+        assert_eq!(sniff_compression(&dir.join("missing")), Compression::None);
+        storage::make_writable_and_remove_all(&dir);
+    }
+
+    #[test]
+    fn extract_member_uses_configured_decompressor_not_path() {
+        // Regression: `tar -xOf x.tar.gz` used to exec `gzip` from $PATH, which
+        // is absent in the hardened systemd unit. The configured tool must be used,
+        // and compression must be sniffed since the source is a `.download.part`.
+        let dir = unique_test_dir("extract-member");
+        let tree = dir.join("tree/apple-kc-kit");
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join("kc-free.bin"), b"kernel-collection-bytes").unwrap();
+        fs::write(tree.join("kit.json"), b"{\"ipsw\":\"x\"}").unwrap();
+
+        let src = dir.join("kc.bin.download.part");
+        let ok = Command::new("tar")
+            .arg("-czf")
+            .arg(&src)
+            .arg("-C")
+            .arg(dir.join("tree"))
+            .arg("apple-kc-kit")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "failed to build test tarball");
+
+        let marker = dir.join("gzip.called");
+        let fake_gzip = dir.join("fake-gzip.sh");
+        fs::write(
+            &fake_gzip,
+            format!("#!/bin/sh\ntouch \"{}\"\nexec gzip \"$@\"\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_gzip, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = ToolPaths {
+            gzip: fake_gzip.to_string_lossy().into_owned(),
+            ..test_tools()
+        };
+        let spec = ArtifactSpec {
+            path: None,
+            url: None,
+            sha256: None,
+            compression: Compression::Auto,
+            extract_member: Some("apple-kc-kit/kc-free.bin".into()),
+            headers_file: None,
+        };
+        let dest = dir.join("kernel-collection.bin");
+        unpack_to_dest(&src, &dest, "kc.bin.download.part", &spec, &tools).unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), b"kernel-collection-bytes");
+        assert!(marker.exists(), "configured gzip was not used by tar");
+        assert_eq!(
+            fs::read(dest.with_extension("kit.json")).unwrap(),
+            b"{\"ipsw\":\"x\"}"
+        );
+        storage::make_writable_and_remove_all(&dir);
+    }
 
     #[test]
     fn sha256_matches_nist_vectors() {
@@ -617,7 +760,6 @@ mod tests {
 
     #[test]
     fn fetch_artifact_file_url_verifies_sha256_and_caches() {
-        use std::path::PathBuf;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nanos = SystemTime::now()
@@ -634,26 +776,7 @@ mod tests {
         fs::write(&src, b"hello-nix-orchard").unwrap();
         let digest = sha256_hex(b"hello-nix-orchard");
 
-        let tools = ToolPaths {
-            cloud_hypervisor: "cloud-hypervisor".into(),
-            passt: "passt".into(),
-            unfsd: "unfsd".into(),
-            qemu: "qemu-system-aarch64".into(),
-            ssh: "ssh".into(),
-            ssh_keygen: "ssh-keygen".into(),
-            nix: "nix".into(),
-            curl: "curl".into(),
-            tar: "tar".into(),
-            zstd: "zstd".into(),
-            xz: "xz".into(),
-            gzip: "gzip".into(),
-            bzip2: "bzip2".into(),
-            ipsw: "ipsw".into(),
-            sgdisk: "sgdisk".into(),
-            guest_kernel: PathBuf::new(),
-            guest_base_initrd: PathBuf::new(),
-            provision_initrd: PathBuf::new(),
-        };
+        let tools = test_tools();
 
         let spec = ArtifactSpec {
             path: None,
@@ -681,7 +804,6 @@ mod tests {
 
     #[test]
     fn fetch_artifact_unlinks_part_on_sha256_mismatch_and_uses_stdin_headers() {
-        use std::path::PathBuf;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nanos = SystemTime::now()
@@ -720,24 +842,8 @@ mod tests {
         let part_file = PathBuf::from(format!("{}.download.part", dest.display()));
 
         let tools = ToolPaths {
-            cloud_hypervisor: "cloud-hypervisor".into(),
-            passt: "passt".into(),
-            unfsd: "unfsd".into(),
-            qemu: "qemu-system-aarch64".into(),
-            ssh: "ssh".into(),
-            ssh_keygen: "ssh-keygen".into(),
-            nix: "nix".into(),
             curl: fake_curl.to_string_lossy().into_owned(),
-            tar: "tar".into(),
-            zstd: "zstd".into(),
-            xz: "xz".into(),
-            gzip: "gzip".into(),
-            bzip2: "bzip2".into(),
-            ipsw: "ipsw".into(),
-            sgdisk: "sgdisk".into(),
-            guest_kernel: PathBuf::new(),
-            guest_base_initrd: PathBuf::new(),
-            provision_initrd: PathBuf::new(),
+            ..test_tools()
         };
 
         let spec = ArtifactSpec {
