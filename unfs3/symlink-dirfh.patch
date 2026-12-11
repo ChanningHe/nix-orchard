@@ -1,0 +1,50 @@
+--- a/fh.c
++++ b/fh.c
+@@ -419,7 +419,9 @@
+ #endif
+             }
+ 
+-            if (strcmp(entry->d_name, "..") != 0 &&
++            /* a forged handle must not lead the walk through a symlink */
++            if (res != -1 && S_ISDIR(buf.st_mode) &&
++                strcmp(entry->d_name, "..") != 0 &&
+                 strcmp(entry->d_name, ".") != 0 &&
+                 FH_HASH(buf.st_ino) == fh->inos[pos]) {
+                 /*
+--- a/nfs.c
++++ b/nfs.c
+@@ -80,10 +80,19 @@
+ nfsstat3 cat_name(const char *path, const char *name, char *result)
+ {
+     char *last;
++    backend_statstruct buf;
+ 
+     if (!path)
+         return NFS3ERR_STALE;
+ 
++    /*
++     * a client may pass any handle as the directory, including one of its
++     * own symlinks; joining a name onto that path would follow the link
++     * out of the export
++     */
++    if (backend_lstat(path, &buf) == 0 && !S_ISDIR(buf.st_mode))
++        return NFS3ERR_NOTDIR;
++
+     if (!name)
+         return NFS3ERR_ACCES;
+ 
+--- a/readdir.c
++++ b/readdir.c
+@@ -110,6 +110,12 @@
+        in the cookieverifier field." */
+     memset(verf, 0, NFS3_COOKIEVERFSIZE);
+ 
++    /* opendir(3) follows a symlink handle out of the export */
++    if (backend_lstat(path, &buf) == 0 && !S_ISDIR(buf.st_mode)) {
++        result.status = NFS3ERR_NOTDIR;
++        return result;
++    }
++
+     search = backend_opendir(path);
+     if (!search) {
+         if ((exports_opts & OPT_REMOVABLE) && (export_point(path))) {

@@ -134,6 +134,10 @@
           inherit pkgs;
           unfs3 = unfs3Pkg;
         };
+        unfs3-hardening = import ./unfs3/hardening-check.nix {
+          inherit pkgs;
+          unfs3 = unfs3Pkg;
+        };
 
         # Verify minimal 2-line zero-config external-builder auto-provisioning
         module-eval-zero-config = evalCheck "zero-config" {

@@ -1,0 +1,82 @@
+--- a/nfs.c
++++ b/nfs.c
+@@ -122,4 +122,16 @@
+ }
+ 
++/*
++ * like cat_name, for an entry about to be created, removed or renamed:
++ * "." and ".." would make it the directory itself or its parent
++ */
++static nfsstat3 cat_new_name(const char *path, const char *name, char *result)
++{
++    if (name && (strcmp(name, ".") == 0 || strcmp(name, "..") == 0))
++        return NFS3ERR_ACCES;
++
++    return cat_name(path, name, result);
++}
++
+ void *nfsproc3_null_3_svc(U(void *argp), U(struct svc_req *rqstp))
+ {
+@@ -506,5 +518,5 @@
+ 
+     PREP(path, argp->where.dir);
+-    result.status = join(cat_name(path, argp->where.name, obj), exports_rw());
++    result.status = join(cat_new_name(path, argp->where.name, obj), exports_rw());
+ 
+     cluster_create(obj, rqstp, &result.status);
+@@ -615,5 +627,5 @@
+     pre = get_pre_cached();
+     result.status =
+-        join3(cat_name(path, argp->where.name, obj),
++        join3(cat_new_name(path, argp->where.name, obj),
+               atomic_attr(argp->attributes), exports_rw());
+ 
+@@ -654,5 +666,5 @@
+     pre = get_pre_cached();
+     result.status =
+-        join3(cat_name(path, argp->where.name, obj),
++        join3(cat_new_name(path, argp->where.name, obj),
+               atomic_attr(argp->symlink.symlink_attributes), exports_rw());
+ 
+@@ -778,5 +790,5 @@
+     pre = get_pre_cached();
+     result.status =
+-        join3(cat_name(path, argp->where.name, obj),
++        join3(cat_new_name(path, argp->where.name, obj),
+               mknod_args(argp->what, obj, &new_mode, &dev), exports_rw());
+ 
+@@ -819,5 +831,5 @@
+     PREP(path, argp->object.dir);
+     result.status =
+-        join(cat_name(path, argp->object.name, obj), exports_rw());
++        join(cat_new_name(path, argp->object.name, obj), exports_rw());
+ 
+     cluster_lookup(obj, rqstp, &result.status);
+@@ -846,5 +858,5 @@
+     PREP(path, argp->object.dir);
+     result.status =
+-        join(cat_name(path, argp->object.name, obj), exports_rw());
++        join(cat_new_name(path, argp->object.name, obj), exports_rw());
+ 
+     cluster_lookup(obj, rqstp, &result.status);
+@@ -878,5 +890,5 @@
+     pre = get_pre_cached();
+     result.status =
+-        join(cat_name(from, argp->from.name, from_obj), exports_rw());
++        join(cat_new_name(from, argp->from.name, from_obj), exports_rw());
+ 
+     cluster_lookup(from_obj, rqstp, &result.status);
+@@ -886,5 +898,5 @@
+     if (result.status == NFS3_OK) {
+         result.status =
+-            join(cat_name(to, argp->to.name, to_obj),
++            join(cat_new_name(to, argp->to.name, to_obj),
+                  exports_compat(to, rqstp));
+ 
+@@ -923,5 +935,5 @@
+     PREP(path, argp->link.dir);
+     pre = get_pre_cached();
+-    result.status = join(cat_name(path, argp->link.name, obj), exports_rw());
++    result.status = join(cat_new_name(path, argp->link.name, obj), exports_rw());
+ 
+     cluster_create(obj, rqstp, &result.status);
