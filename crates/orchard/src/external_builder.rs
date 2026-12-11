@@ -237,6 +237,20 @@ pub fn snapshot_is_valid(snapshot_dir: &Path, expected_fp: &str) -> Option<Snaps
     }
 }
 
+/// Cloud Hypervisor writes `vm/{config.json,memory-ranges,state.json}` as 0600.
+/// External builders run as `nixbldN`, which reaches the snapshot only through
+/// the daemon's group, so published snapshot files must be group-readable.
+pub fn make_snapshot_group_readable(snapshot_dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(snapshot_dir.join("vm"))? {
+        let path = entry?.path();
+        let mode = fs::metadata(&path)?.permissions().mode() & 0o7777;
+        if mode & 0o040 == 0 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o040))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn snapshot_lock_path(snapshot_dir: &Path) -> PathBuf {
     PathBuf::from(format!("{}.lock", snapshot_dir.display()))
 }
@@ -1396,6 +1410,8 @@ where
         ch::vm_pause(&api_sock).map_err(|e| format!("vm.pause failed: {e}"))?;
         let dest_url = format!("file://{}/vm", tmp_snap.display());
         ch::vm_snapshot(&api_sock, &dest_url).map_err(|e| format!("vm.snapshot failed: {e}"))?;
+        make_snapshot_group_readable(&tmp_snap)
+            .map_err(|e| format!("failed to make snapshot group-readable: {e}"))?;
 
         let disk_snap = tmp_snap.join("disk-snap.raw");
         let clone_method = storage::clone_disk_cow(&disk_overlay, &disk_snap)
@@ -1511,6 +1527,24 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    #[test]
+    fn snapshot_vm_files_become_group_readable() {
+        let dir = std::env::temp_dir().join(format!("orchard-snapperm-{}", sys::current_pid()));
+        let vm = dir.join("vm");
+        fs::create_dir_all(&vm).unwrap();
+        for (name, mode) in [("config.json", 0o600), ("memory-ranges", 0o600), ("state.json", 0o644)] {
+            let p = vm.join(name);
+            fs::write(&p, b"x").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        make_snapshot_group_readable(&dir).unwrap();
+        for (name, want) in [("config.json", 0o640), ("memory-ranges", 0o640), ("state.json", 0o644)] {
+            let got = fs::metadata(vm.join(name)).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(got, want, "{name}: {got:o}");
+        }
+        storage::make_writable_and_remove_all(&dir);
     }
 
     #[test]

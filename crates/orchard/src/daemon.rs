@@ -1710,6 +1710,12 @@ fn spawn_bootstrap_thread(state: Arc<DaemonState>) {
                 Mode::ExternalBuilder => {
                     let fp = state.cfg.snapshot_fingerprint();
                     let snap_dir = &state.cfg.external_builder.snapshot_dir;
+                    // Repair snapshots captured before files were published group-readable
+                    if snap_dir.join("vm").is_dir() {
+                        if let Err(e) = external_builder::make_snapshot_group_readable(snap_dir) {
+                            eprintln!("orchard(daemon): warning: cannot make snapshot group-readable: {e}");
+                        }
+                    }
                     if external_builder::snapshot_is_valid(snap_dir, &fp).is_none() {
                         if let Some(_snap_busy) =
                             SnapshotBusyGuard::try_acquire(&state.snapshot_in_progress)
