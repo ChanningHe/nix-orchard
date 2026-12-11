@@ -313,6 +313,21 @@ struct SlotGuard {
 
 impl SlotGuard {
     fn acquire(cfg: &Config, job_id: &str) -> Result<Self, String> {
+        // Quick status check so builds started during first-time async provisioning
+        // print a helpful progress message before waiting on `acquire_slot`.
+        if let Ok(st) = rpc::rpc_call(
+            &cfg.control_socket,
+            &JsonValue::object([("op", JsonValue::from("status"))]),
+            Duration::from_secs(2),
+        ) {
+            if st.get_bool("provisioning_ready") == Some(false) {
+                let phase = st.get_str("provisioning_phase").unwrap_or("initializing");
+                let detail = st.get_str("provisioning_detail").unwrap_or("");
+                eprintln!(
+                    "orchard(ext): waiting for nix-orchard daemon initialization ({phase}: {detail})..."
+                );
+            }
+        }
         let req = JsonValue::object([
             ("op", JsonValue::from("acquire_slot")),
             ("job_id", JsonValue::from(job_id)),

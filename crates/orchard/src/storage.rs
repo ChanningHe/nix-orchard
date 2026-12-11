@@ -41,6 +41,57 @@ pub fn is_qcow2(path: &Path) -> bool {
     u32::from_be_bytes(magic) == QCOW2_MAGIC
 }
 
+/// Read the GPT partition 1 UniquePartitionGUID from a raw disk image and format
+/// it as a standard lowercase RFC 4122 UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub fn read_gpt_partition_uuid(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path)
+        .map_err(|e| format!("failed to open disk image {} for GPT probe: {e}", path.display()))?;
+    let mut hdr = [0u8; 92];
+    f.seek(SeekFrom::Start(512))
+        .and_then(|_| f.read_exact(&mut hdr))
+        .map_err(|e| format!("failed to read GPT header from {}: {e}", path.display()))?;
+    if &hdr[0..8] != b"EFI PART" {
+        return Err(format!(
+            "disk image {} does not have a valid GPT header (missing 'EFI PART')",
+            path.display()
+        ));
+    }
+    let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap());
+    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap());
+    if num_entries == 0 || entry_size < 128 || entries_lba == 0 {
+        return Err(format!(
+            "disk image {} has invalid GPT partition table metadata",
+            path.display()
+        ));
+    }
+    let mut entry = [0u8; 128];
+    f.seek(SeekFrom::Start(entries_lba.saturating_mul(512)))
+        .and_then(|_| f.read_exact(&mut entry))
+        .map_err(|e| format!("failed to read GPT partition 1 from {}: {e}", path.display()))?;
+    if entry[0..16].iter().all(|&b| b == 0) {
+        return Err(format!(
+            "disk image {} has an empty GPT partition 1 entry",
+            path.display()
+        ));
+    }
+    let g = &entry[16..32];
+    if g.iter().all(|&b| b == 0) {
+        return Err(format!(
+            "disk image {} has an all-zero GPT partition 1 UUID",
+            path.display()
+        ));
+    }
+    let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
+    let d2 = u16::from_le_bytes([g[4], g[5]]);
+    let d3 = u16::from_le_bytes([g[6], g[7]]);
+    // XNU IOKit GPTSCHEME publishes IOMedia UUID in UPPERCASE and matches case-sensitively.
+    Ok(format!(
+        "{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
+    ))
+}
+
 /// Clone `src` to `dst` using instant `FICLONE` reflink when supported,
 /// transparently falling back to a sparse-aware file copy.
 pub fn clone_disk_cow(src: &Path, dst: &Path) -> io::Result<CloneMethod> {
@@ -319,6 +370,42 @@ mod tests {
         }
         copy_sparse(&src, &dst).unwrap();
         assert_eq!(fs::read(&src).unwrap(), fs::read(&dst).unwrap());
+        make_writable_and_remove_all(&dir);
+    }
+
+    #[test]
+    fn reads_gpt_partition_1_uuid() {
+        let dir = tmp_dir("gpt-uuid");
+        let img = dir.join("disk.img");
+        let mut data = vec![0u8; 4096];
+        // LBA 1: GPT header
+        data[512..520].copy_from_slice(b"EFI PART");
+        data[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes()); // entries_lba = 2
+        data[512 + 80..512 + 84].copy_from_slice(&128u32.to_le_bytes()); // num_entries
+        data[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes()); // entry_size
+        // LBA 2: Partition 1 type GUID (non-zero) + UniquePartitionGUID for
+        // 11111111-2222-3333-4444-555555555555 (mixed-endian)
+        data[1024..1040].copy_from_slice(&[1u8; 16]);
+        let mixed: [u8; 16] = [
+            0xdd, 0xcc, 0xbb, 0xaa, // LE u32 -> AABBCCDD
+            0xff, 0xee, // LE u16 -> EEFF
+            0x33, 0x33, // LE u16 -> 3333
+            0x44, 0xab, // BE -> 44AB
+            0xcd, 0xef, 0x55, 0x55, 0x55, 0x55, // BE
+        ];
+        data[1024 + 16..1024 + 32].copy_from_slice(&mixed);
+        fs::write(&img, &data).unwrap();
+
+        assert_eq!(
+            read_gpt_partition_uuid(&img).unwrap(),
+            "AABBCCDD-EEFF-3333-44AB-CDEF55555555"
+        );
+
+        // Corrupt signature fails cleanly
+        data[512..520].copy_from_slice(b"NOT A PT");
+        fs::write(&img, &data).unwrap();
+        assert!(read_gpt_partition_uuid(&img).is_err());
+
         make_writable_and_remove_all(&dir);
     }
 }

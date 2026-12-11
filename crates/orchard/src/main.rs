@@ -5,6 +5,7 @@ mod daemon;
 mod external_builder;
 mod fetch;
 mod json;
+mod provision;
 mod rpc;
 mod storage;
 mod sys;

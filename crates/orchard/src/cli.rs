@@ -247,6 +247,19 @@ fn cmd_status(cfg: &Config, as_json: bool) -> i32 {
     if let Some(up) = status.get_u64("uptime_sec") {
         println!("  uptime       : {}s", up);
     }
+    if let Some(phase) = status.get_str("provisioning_phase") {
+        let detail = status.get_str("provisioning_detail").unwrap_or("");
+        if phase == "ready" {
+            println!("  provisioning : ready");
+        } else if !detail.is_empty() && detail != phase {
+            println!("  provisioning : {phase} ({detail})");
+        } else {
+            println!("  provisioning : {phase}");
+        }
+    }
+    if let Some(uuid) = status.get_str("root_uuid") {
+        println!("  root uuid    : {uuid}");
+    }
 
     match cfg.mode {
         Mode::ExternalBuilder => {
@@ -438,7 +451,21 @@ fn cmd_doctor(cfg: &Config, as_json: bool) -> i32 {
         },
     });
 
-    // 5. Base disk image & KernelCollection
+    // 5. Daemon reachability & provisioning phase (checked early so artifact
+    // checks can distinguish in-progress async provisioning from missing files)
+    let daemon_status_res = rpc::rpc_call(
+        &cfg.control_socket,
+        &JsonValue::object([("op", JsonValue::from("status"))]),
+        Duration::from_secs(2),
+    );
+    let daemon_provisioning = daemon_status_res
+        .as_ref()
+        .ok()
+        .and_then(|st| st.get_str("provisioning_phase"))
+        .map(|p| p != "ready" && p != "failed")
+        .unwrap_or(false);
+
+    // 6. Base disk image, KernelCollection & GPT root UUID
     let disk_path = cfg.resolved_disk_path();
     checks.push(match fs::metadata(&disk_path) {
         Ok(m) if m.len() > 0 => CheckResult {
@@ -448,6 +475,14 @@ fn cmd_doctor(cfg: &Config, as_json: bool) -> i32 {
                 "{} ({:.2} GiB)",
                 disk_path.display(),
                 m.len() as f64 / (1024.0 * 1024.0 * 1024.0)
+            ),
+        },
+        _ if daemon_provisioning => CheckResult {
+            name: "disk_image",
+            status: "warn",
+            detail: format!(
+                "daemon is currently provisioning {} (check 'orchard status')",
+                disk_path.display()
             ),
         },
         _ => CheckResult {
@@ -468,6 +503,14 @@ fn cmd_doctor(cfg: &Config, as_json: bool) -> i32 {
                 m.len() as f64 / (1024.0 * 1024.0)
             ),
         },
+        _ if daemon_provisioning => CheckResult {
+            name: "kernel_collection",
+            status: "warn",
+            detail: format!(
+                "daemon is currently fetching {} (check 'orchard status')",
+                kc_path.display()
+            ),
+        },
         _ => CheckResult {
             name: "kernel_collection",
             status: "fail",
@@ -475,7 +518,32 @@ fn cmd_doctor(cfg: &Config, as_json: bool) -> i32 {
         },
     });
 
-    // 6. Guest kernel & base initrd
+    checks.push(match cfg.effective_root_uuid() {
+        Ok(u) => CheckResult {
+            name: "root_uuid",
+            status: "ok",
+            detail: format!(
+                "{u} ({})",
+                if cfg.root_uuid.is_some() {
+                    "configured"
+                } else {
+                    "auto-detected from GPT"
+                }
+            ),
+        },
+        Err(_) if daemon_provisioning => CheckResult {
+            name: "root_uuid",
+            status: "warn",
+            detail: "pending disk image provisioning".into(),
+        },
+        Err(e) => CheckResult {
+            name: "root_uuid",
+            status: "fail",
+            detail: e,
+        },
+    });
+
+    // 7. Guest kernel & base initrd
     checks.push(if cfg.tools.guest_kernel.is_file() {
         CheckResult {
             name: "guest_kernel",
@@ -545,18 +613,34 @@ fn cmd_doctor(cfg: &Config, as_json: bool) -> i32 {
         detail: snap_status.1,
     });
 
-    // 8. Control socket reachability
-    let rpc_ok = rpc::rpc_call(
-        &cfg.control_socket,
-        &JsonValue::object([("op", JsonValue::from("status"))]),
-        Duration::from_secs(2),
-    );
-    checks.push(match rpc_ok {
-        Ok(_) => CheckResult {
-            name: "control_socket",
-            status: "ok",
-            detail: format!("daemon reachable at {}", cfg.control_socket.display()),
-        },
+    // 8. Control socket reachability & provisioning status
+    checks.push(match daemon_status_res {
+        Ok(st) => {
+            let phase = st.get_str("provisioning_phase").unwrap_or("ready");
+            let detail = st.get_str("provisioning_detail").unwrap_or("");
+            if phase == "failed" {
+                CheckResult {
+                    name: "control_socket",
+                    status: "fail",
+                    detail: format!("daemon provisioning failed: {detail}"),
+                }
+            } else if phase != "ready" {
+                CheckResult {
+                    name: "control_socket",
+                    status: "warn",
+                    detail: format!(
+                        "daemon reachable at {} (initializing: {phase} - {detail})",
+                        cfg.control_socket.display()
+                    ),
+                }
+            } else {
+                CheckResult {
+                    name: "control_socket",
+                    status: "ok",
+                    detail: format!("daemon reachable and ready at {}", cfg.control_socket.display()),
+                }
+            }
+        }
         Err(e) => CheckResult {
             name: "control_socket",
             status: "warn",

@@ -9,9 +9,15 @@ let
   kmods = xnulinux-nopac.lib.${system}.mkXnulinuxKmods { kernel = guestKernel; };
 
   orchardPkg = import ../crates/orchard { inherit pkgs; };
+  guestTools = import ../guest-tools { inherit pkgs; };
   guestBaseInitrd = import ../image/mk-guest-initrd.nix {
     inherit pkgs guestKernel kmods;
   };
+  provisionInitrd = import ../image/mk-provision-initrd.nix {
+    inherit pkgs guestKernel guestTools;
+    rewriteMachoTree = xnulinux-nopac.packages.${system}.rewrite-macho-tree;
+  };
+  autoProvision = cfg.diskImage == null;
 
   artifactSubmodule = lib.types.submodule {
     options = {
@@ -94,7 +100,7 @@ let
     runtime_dir = "/run/nix-orchard";
     control_socket = "/run/nix-orchard/control.sock";
     console_log_file = cfg.consoleLogFile;
-    disk_image = artifactToJson cfg.diskImage;
+    disk_image = if cfg.diskImage == null then null else artifactToJson cfg.diskImage;
     kernel_collection = artifactToJson cfg.kernelCollection;
     root_uuid = cfg.rootUuid;
     resources = {
@@ -132,8 +138,17 @@ let
       boot_timeout_sec = cfg.lifecycle.bootTimeoutSeconds;
       internal_ssh_port = cfg.lifecycle.internalSshPort;
       snapshot_enable = cfg.lifecycle.snapshot.enable;
+      snapshot_auto_warm = cfg.lifecycle.snapshot.autoWarm;
       restore_mode = cfg.lifecycle.snapshot.memoryRestoreMode;
       sync_clock_on_wake = cfg.lifecycle.snapshot.syncClockOnWake;
+    };
+    provisioning = {
+      enabled = autoProvision;
+      ipsw_url = cfg.provisioning.ipswUrl;
+      ipsw_path = cfg.provisioning.ipswPath;
+      ramdisk_sha256 = cfg.provisioning.ramdiskSha256;
+      image_size_mib = cfg.provisioning.imageSizeMiB;
+      nopac = cfg.provisioning.nopac;
     };
     external_builder = {
       max_concurrent_vms = cfg.externalBuilder.maxConcurrentVms;
@@ -163,8 +178,11 @@ let
       xz = "${pkgs.xz}/bin/xz";
       gzip = "${pkgs.gzip}/bin/gzip";
       bzip2 = "${pkgs.bzip2}/bin/bzip2";
+      ipsw = if autoProvision then "${pkgs.ipsw}/bin/ipsw" else "ipsw";
+      sgdisk = if autoProvision then "${pkgs.gptfdisk}/bin/sgdisk" else "sgdisk";
       guest_kernel = "${guestKernel}/Image";
       guest_base_initrd = "${guestBaseInitrd}";
+      provision_initrd = if autoProvision then "${provisionInitrd}" else "";
     };
   };
 
@@ -175,18 +193,61 @@ in
     enable = lib.mkEnableOption "headless aarch64-darwin Nix remote builder via xnulinux-nopac";
 
     mode = lib.mkOption {
-      type = lib.types.enum [ "ssh-ng" "external-builder" ];
-      default = "ssh-ng";
+      type = lib.types.enum [ "external-builder" "ssh-ng" ];
+      default = "external-builder";
       description = ''
         Builder integration mode:
-        - 'ssh-ng' (default): classic Nix remote builder over SSH (`ssh-ng://orchard`) supporting
-          both persistent and ephemeral warm-snapshot lifecycles with local virtio-blk disk speed
+        - 'external-builder' (default): Nix 2.32+ `external-builders` per-derivation ephemeral VM
+          sharing the host `/nix/store` directly via NFSv3 over `passt` + `unfs3` (0 B `/nix/store`
+          inside the macOS image, zero SSH/nix-daemon inside macOS, ~0.88 s Cloud Hypervisor
+          warm-snapshot restore, and full zero-config auto-provisioning when `diskImage = null`).
+        - 'ssh-ng': classic Nix remote builder over SSH (`ssh-ng://orchard`) supporting both
+          persistent and ephemeral warm-snapshot lifecycles with local virtio-blk disk speed
           and zero Nix experimental-feature requirements.
-        - 'external-builder': Nix 2.32+ `external-builders` per-derivation ephemeral VM sharing
-          the host `/nix/store` directly via NFSv3 over `passt` + `unfs3` (0 B `/nix/store` inside
-          the macOS image, zero SSH/nix-daemon inside macOS, ~0.88 s Cloud Hypervisor warm-snapshot
-          restore when warmed via `orchard snapshot`).
       '';
+    };
+
+    acceptAppleLicense = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Acknowledge that you will comply with Apple's macOS Software License Agreement.
+        Required only when `diskImage = null` (auto-provisioning mode) and no local
+        `provisioning.ipswPath` is provided, so `orchard` may download the version-matched
+        macOS RestoreRamDisk directly from Apple's official CDN (`updates.cdn-apple.com`).
+      '';
+    };
+
+    provisioning = {
+      ipswUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Apple IPSW URL override for auto-provisioning. When null, reads the version-matched 'ipsw' URL from apple-kc-kit's kit.json.";
+      };
+
+      ipswPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional local .ipsw or RestoreRamDisk .dmg/.raw path for offline auto-provisioning.";
+      };
+
+      ramdiskSha256 = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional SHA-256 checksum (hex or Nix SRI) verified on the extracted RestoreRamDisk.";
+      };
+
+      imageSizeMiB = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 1536;
+        description = "Size (MiB) of the auto-provisioned thin HFS+ macOS root disk image.";
+      };
+
+      nopac = lib.mkOption {
+        type = lib.types.enum [ "auto" "always" "never" ];
+        default = "auto";
+        description = "Whether auto-provisioning runs rewrite-macho-tree for non-PAC ARMv8.2-A CPUs ('auto' inspects /proc/cpuinfo 'paca').";
+      };
     };
 
     externalBuilder = {
@@ -240,10 +301,13 @@ in
     };
 
     diskImage = lib.mkOption {
-      type = artifactType;
+      type = lib.types.nullOr artifactType;
+      default = null;
       description = ''
-        macOS builder disk image source. Accepts either a string (local path or http/https/file URL)
-        or an attrset `{ path / url, sha256, compression, extractMember, headersFile }`.
+        Optional macOS builder disk image source. When `null` (default in `external-builder` mode),
+        `orchard` automatically provisions a thin HFS+ image on first start (requires
+        `acceptAppleLicense = true` or a local `provisioning.ipswPath`). Accepts a local path,
+        URL, or attrset `{ path / url, sha256, compression, extractMember, headersFile }`.
       '';
       example = {
         url = "https://artifacts.example.com/macos-27.2-builder.img.zst";
@@ -253,19 +317,22 @@ in
 
     kernelCollection = lib.mkOption {
       type = artifactType;
-      description = ''
-        xnulinux kernel collection (`kc-apple.bin` or `kc-free.bin`). Accepts a local path, URL,
-        or attrset (including `extractMember` for extracting from `apple-kc-kit.tar.gz`).
-      '';
-      example = {
+      default = {
         url = "https://github.com/AFK-surf/xnulinux/releases/download/v2026.12.5/apple-kc-kit.tar.gz";
         extractMember = "apple-kc-kit/kc-free.bin";
+        sha256 = "026087114c450117f814b37baddbdc035cc40c3f08bb6db668cbd238b0d8e0b7";
       };
+      description = ''
+        xnulinux kernel collection (`kc-free.bin` or `kc-apple.bin`). Defaults to the open-source
+        `kc-free.bin` release from `AFK-surf/xnulinux` (verified by SHA-256). Accepts a local path,
+        URL, or attrset (including `extractMember` for tarballs).
+      '';
     };
 
     rootUuid = lib.mkOption {
-      type = lib.types.str;
-      description = "GPT partition UUID of the macOS root volume inside diskImage.";
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional GPT partition UUID of the macOS root volume. When null (default), automatically detected from GPT partition 1 of diskImage.";
     };
 
     cpus = lib.mkOption {
@@ -450,7 +517,13 @@ in
         enable = lib.mkOption {
           type = lib.types.bool;
           default = true;
-          description = "Use Cloud Hypervisor warm snapshot restore (~0.3-0.9s wake). Automatically falls back to cold boot if no valid snapshot exists yet; create one with `orchard snapshot`.";
+          description = "Use Cloud Hypervisor warm snapshot restore (~0.3-0.9s wake). Automatically falls back to cold boot if no valid snapshot exists yet; create/refresh manually with `orchard snapshot`.";
+        };
+
+        autoWarm = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Automatically capture a Cloud Hypervisor warm snapshot in the background on daemon startup when no valid snapshot exists.";
         };
 
         memoryRestoreMode = lib.mkOption {
@@ -499,8 +572,20 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = (cfg.diskImage.path != null) != (cfg.diskImage.url != null);
-        message = "services.nix-orchard.diskImage: set exactly one of 'path' or 'url'.";
+        assertion = cfg.diskImage == null || ((cfg.diskImage.path != null) != (cfg.diskImage.url != null));
+        message = "services.nix-orchard.diskImage: set exactly one of 'path' or 'url' (or leave null for auto-provisioning in external-builder mode).";
+      }
+      {
+        assertion = cfg.diskImage != null || cfg.mode == "external-builder";
+        message = "services.nix-orchard.diskImage is required when mode = 'ssh-ng' (automatic provisioning is only supported for mode = 'external-builder').";
+      }
+      {
+        assertion = cfg.diskImage != null || cfg.acceptAppleLicense || cfg.provisioning.ipswPath != null;
+        message = ''
+          services.nix-orchard: auto-provisioning (diskImage = null) downloads the version-matched macOS RestoreRamDisk directly from Apple's official CDN.
+          Set `services.nix-orchard.acceptAppleLicense = true;` to acknowledge compliance with Apple's macOS Software License Agreement,
+          or supply your own `services.nix-orchard.diskImage` / `services.nix-orchard.provisioning.ipswPath`.
+        '';
       }
       {
         assertion = (cfg.kernelCollection.path != null) != (cfg.kernelCollection.url != null);
@@ -537,7 +622,7 @@ in
     ];
 
     warnings =
-      lib.optional (cfg.diskImage.url != null && cfg.diskImage.sha256 == null)
+      lib.optional (cfg.diskImage != null && cfg.diskImage.url != null && cfg.diskImage.sha256 == null)
         "services.nix-orchard.diskImage.url is set without sha256; integrity verification is disabled."
       ++ lib.optional (cfg.kernelCollection.url != null && cfg.kernelCollection.sha256 == null)
         "services.nix-orchard.kernelCollection.url is set without sha256; integrity verification is disabled.";
@@ -595,11 +680,9 @@ in
         SupplementaryGroups = [ "kvm" ];
         AmbientCapabilities = lib.mkIf (cfg.networking.mode == "tap") [ "CAP_NET_ADMIN" ];
         CapabilityBoundingSet = lib.mkIf (cfg.networking.mode == "tap") [ "CAP_NET_ADMIN" ];
-        ExecStartPre = "${orchardPkg}/bin/orchard --config /etc/nix-orchard/config.json fetch";
         ExecStart = "${orchardPkg}/bin/orchard --config /etc/nix-orchard/config.json daemon";
         Restart = if cfg.watchdog.restartOnFailure then "on-failure" else "no";
         RestartSec = "5s";
-        TimeoutStartSec = "infinity"; # Allow large initial URL image downloads
         WatchdogSec = lib.mkIf cfg.watchdog.enable "60s";
         StateDirectory = "nix-orchard";
         StateDirectoryMode = "0750";

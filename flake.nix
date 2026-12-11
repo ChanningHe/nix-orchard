@@ -57,32 +57,12 @@
         '';
       };
 
-      guestTools = pkgs.runCommand "nix-orchard-guest-tools" {
-        nativeBuildInputs = [
-          pkgs.llvmPackages.clang-unwrapped
-          pkgs.llvmPackages.lld
-          pkgs.ldid
-        ];
-      } ''
-        mkdir -p "$out/bin"
-        clang -target arm64-apple-macos15 -O2 -Wall -Wextra -ffreestanding -fno-builtin \
-          -c ${./guest-tools/orchard-ifconfig.c} -o orchard-ifconfig.o
-        ld64.lld -arch arm64 -platform_version macos 15.0 15.0 \
-          -execute -o "$out/bin/orchard-ifconfig" orchard-ifconfig.o ${./guest-tools/libSystem.tbd}
-        ldid -S${./guest-tools/orchard-ifconfig.entitlements} "$out/bin/orchard-ifconfig"
+      guestTools = import ./guest-tools { inherit pkgs; };
 
-        clang -target arm64-apple-macos15 -O2 -Wall -Wextra -ffreestanding -fno-builtin \
-          -c ${./guest-tools/orchard-mount-nfs.c} -o orchard-mount-nfs.o
-        ld64.lld -arch arm64 -platform_version macos 15.0 15.0 \
-          -execute -o "$out/bin/orchard-mount-nfs" orchard-mount-nfs.o ${./guest-tools/libSystem.tbd}
-        ldid -S "$out/bin/orchard-mount-nfs"
-
-        clang -target arm64-apple-macos15 -O2 -Wall -Wextra -ffreestanding -fno-builtin \
-          -c ${./guest-tools/orchard-ext-ctl.c} -o orchard-ext-ctl.o
-        ld64.lld -arch arm64 -platform_version macos 15.0 15.0 \
-          -execute -o "$out/bin/orchard-ext-ctl" orchard-ext-ctl.o ${./guest-tools/libSystem.tbd}
-        ldid -S "$out/bin/orchard-ext-ctl"
-      '';
+      provisionInitrd = import ./image/mk-provision-initrd.nix {
+        inherit pkgs guestKernel guestTools;
+        rewriteMachoTree = xnulinux-nopac.packages.${system}.rewrite-macho-tree;
+      };
 
       prepareExternalRootfs = pkgs.writeShellApplication {
         name = "nix-orchard-prepare-external-rootfs";
@@ -138,6 +118,7 @@
         orchard = orchardPkg;
         guest-tools = guestTools;
         guest-base-initrd = guestBaseInitrd;
+        provision-initrd = provisionInitrd;
         prepare-rootfs = prepareRootfs;
         prepare-external-rootfs = prepareExternalRootfs;
         build-hfs-image = buildHfsImage;
@@ -146,9 +127,25 @@
       };
 
       checks.${system} = {
-        # Verify default cloud-hypervisor + passt backend
+        # Verify minimal 2-line zero-config external-builder auto-provisioning
+        module-eval-zero-config = evalCheck "zero-config" {
+          enable = true;
+          acceptAppleLicense = true;
+        } (eval: cfgJson: ''
+          grep -q '"mode": "external-builder"' "$out"
+          grep -q '"backend": "cloud-hypervisor"' "$out"
+          grep -q '"enabled": true' "${cfgJson}"
+          grep -q '"snapshot_auto_warm": true' "${cfgJson}"
+          grep -q 'apple-kc-kit/kc-free.bin' "${cfgJson}"
+          grep -q 'orchard-provision-initrd.cpio.gz' "${cfgJson}"
+          ! grep -q '/nix/store/.*qemu' "${cfgJson}"
+          printf '%s\n' '${eval.config.nix.settings.external-builders}' | grep -q '"aarch64-darwin"'
+        '');
+
+        # Verify ssh-ng cloud-hypervisor + passt backend
         module-eval-ch = evalCheck "ch" {
           enable = true;
+          mode = "ssh-ng";
           backend = "cloud-hypervisor";
           diskImage = "/var/lib/nix-orchard/macos.img";
           kernelCollection = "/var/lib/nix-orchard/kc-apple.bin";
@@ -167,6 +164,7 @@
         # Verify ephemeral on-demand mode with warm snapshot restore + watchdog
         module-eval-ephemeral = evalCheck "ephemeral" {
           enable = true;
+          mode = "ssh-ng";
           backend = "cloud-hypervisor";
           lifecycle = {
             mode = "ephemeral";
@@ -175,7 +173,6 @@
           };
           diskImage = "/var/lib/nix-orchard/macos.img";
           kernelCollection = "/var/lib/nix-orchard/kc-apple.bin";
-          rootUuid = "11111111-2222-3333-4444-555555555555";
           cpus = 16;
           memoryGiB = 16;
           nix.autoRegisterBuildMachine = true;
@@ -185,21 +182,22 @@
           grep -q '"lifecycle": "ephemeral"' "$out"
         '');
 
-        # Verify external-builder mode with Cloud Hypervisor warm snapshot
+        # Verify external-builder mode with explicit local disk + Cloud Hypervisor warm snapshot
         module-eval-external-builder = evalCheck "external-builder" {
           enable = true;
           mode = "external-builder";
           backend = "cloud-hypervisor";
           diskImage = "/var/lib/nix-orchard/macos-ext.img";
           kernelCollection = "/var/lib/nix-orchard/kc-free.bin";
-          rootUuid = "11111111-2222-3333-4444-555555555555";
           cpus = 8;
           memoryGiB = 8;
           lifecycle.snapshot.enable = true;
           externalBuilder.maxConcurrentVms = 3;
-        } (eval: _cfgJson: ''
+        } (eval: cfgJson: ''
           grep -q '"mode": "external-builder"' "$out"
           grep -q '"max_concurrent_vms": 3' "$out"
+          # Explicit diskImage must not pull ipsw/provision-initrd into closure
+          ! grep -q 'orchard-provision-initrd' "${cfgJson}"
           printf '%s\n' '${eval.config.nix.settings.external-builders}' | grep -q '"aarch64-darwin"'
           printf '%s\n' '${eval.config.nix.settings.external-builders}' | grep -q 'external-build'
           printf '%s\n' '${eval.config.nix.settings.external-builders}' | grep -q '/etc/nix-orchard/config.json'
@@ -208,6 +206,7 @@
         # Verify fallback qemu backend + overlay + autoRegisterBuildMachine
         module-eval-qemu = evalCheck "qemu" {
           enable = true;
+          mode = "ssh-ng";
           backend = "qemu";
           diskImage = "/var/lib/nix-orchard/macos.img";
           kernelCollection = "/var/lib/nix-orchard/kc.bin";
@@ -223,6 +222,7 @@
         # Verify remote URL mode + sha256 + extractMember + extra store disk + watchdog
         module-eval-url = evalCheck "url" {
           enable = true;
+          mode = "ssh-ng";
           diskImage = {
             url = "https://artifacts.example.com/macos-27.2.img.zst";
             sha256 = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -392,12 +392,30 @@
           cp "$TMPDIR/toc.txt" "$out"
         '';
 
+        # Verify pure-Nix build-time provision-initrd contents
+        provision-initrd-unit = pkgs.runCommand "check-provision-initrd" {
+          nativeBuildInputs = [ pkgs.gzip pkgs.cpio pkgs.coreutils pkgs.gnugrep ];
+        } ''
+          set -euo pipefail
+          test -s "${provisionInitrd}"
+          gzip -dc "${provisionInitrd}" | cpio -t --quiet > "$TMPDIR/toc.txt"
+          for entry in init bin/busybox bin/apfs-fuse bin/mkfs.hfsplus bin/rewrite-macho-tree \
+                       lib/modules/fuse.ko lib/modules/hfsplus.ko \
+                       overlay/sbin/orchard-ifconfig overlay/sbin/orchard-mount-nfs overlay/sbin/orchard-ext-ctl \
+                       overlay/private/etc/orchard-ext-init.sh \
+                       overlay/System/Library/LaunchDaemons/com.nix-orchard.external.plist; do
+            grep -qx "$entry" "$TMPDIR/toc.txt"
+          done
+          cp "$TMPDIR/toc.txt" "$out"
+        '';
+
         # Verify orchard daemon starts, serves status --json over control.sock, and exits cleanly on SIGTERM
         orchard-daemon-rpc-unit = pkgs.runCommand "check-orchard-daemon-rpc" {
           nativeBuildInputs = [ orchardPkg pkgs.coreutils pkgs.gnugrep ];
         } ''
           set -euo pipefail
           mkdir -p "$TMPDIR/state" "$TMPDIR/run" "$TMPDIR/log"
+          touch "$TMPDIR/mock.img" "$TMPDIR/mock.kc"
           cat > "$TMPDIR/config.json" <<EOF
           {
             "version": 1,
@@ -419,6 +437,9 @@
               "xnu_ram_mib": 3584,
               "boot_args": "amfi_get_out_of_my_way=1 cs_enforcement_disable=1 lp-sip0=2050"
             },
+            "lifecycle": {
+              "snapshot_auto_warm": false
+            },
             "external_builder": {
               "max_concurrent_vms": 2,
               "timeout_sec": 60,
@@ -437,8 +458,13 @@
           done
           test -S "$TMPDIR/run/control.sock"
 
-          orchard --config "$TMPDIR/config.json" status --json > "$out"
+          for _ in $(seq 1 60); do
+            orchard --config "$TMPDIR/config.json" status --json > "$out"
+            grep -q '"provisioning_ready": true' "$out" && break
+            sleep 0.05
+          done
           grep -q '"daemon_running": true' "$out"
+          grep -q '"provisioning_phase": "ready"' "$out"
           grep -q '"mode": "external-builder"' "$out"
           grep -q '"max_concurrent_vms": 2' "$out"
 

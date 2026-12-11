@@ -5,6 +5,7 @@
 {
   services.nix-orchard = {
     enable = true;
+    mode = "ssh-ng";
 
     cpus = 16;
     memoryGiB = 16;

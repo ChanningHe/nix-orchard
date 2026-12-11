@@ -1,9 +1,8 @@
 //! Pure-Rust SHA-256, Nix SRI base64 normalization, `flock`-locked atomic
 //! artifact fetcher, and SSH keypair bootstrapper.
 
-use crate::ch;
 use crate::config::{ArtifactSpec, Compression, Config, Mode, ToolPaths};
-use crate::external_builder;
+use crate::provision;
 use crate::storage;
 use crate::sys::{self, FileLock};
 use std::fs::{self, File, OpenOptions};
@@ -233,7 +232,7 @@ pub fn normalize_sha256(raw: &str) -> Result<String, String> {
     Ok(lower)
 }
 
-fn verify_sha256(path: &Path, expected: Option<&str>) -> Result<(), String> {
+pub fn verify_sha256(path: &Path, expected: Option<&str>) -> Result<(), String> {
     let Some(exp) = expected else {
         return Ok(());
     };
@@ -308,6 +307,39 @@ fn unpack_to_dest(
                 .map_err(|e| format!("failed to run {}: {e}", tools.tar))?;
             if !status.success() {
                 return Err(format!("tar extraction failed with {status}"));
+            }
+            // Best-effort: if the tarball also contains a sibling `kit.json`
+            // (e.g. `apple-kc-kit/kit.json` alongside `apple-kc-kit/kc-free.bin`),
+            // extract it to `<dest>.kit.json` so auto-provisioning can read the
+            // version-matched Apple IPSW URL without hardcoding it in nix-orchard.
+            let kit_member = match member.rsplit_once('/') {
+                Some((dir, _)) => format!("{dir}/kit.json"),
+                None => "kit.json".to_string(),
+            };
+            if kit_member != *member {
+                let kit_dest = dest.with_extension("kit.json");
+                let kit_tmp = dest.with_extension(format!("kit.json.tmp.{}", sys::current_pid()));
+                if let Ok(kf) = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&kit_tmp)
+                {
+                    let mut kcmd = Command::new(&tools.tar);
+                    kcmd.arg("-xOf")
+                        .arg(src)
+                        .arg(&kit_member)
+                        .stdout(Stdio::from(kf))
+                        .stderr(Stdio::null());
+                    sys::configure_child_isolation(&mut kcmd, false);
+                    let ok = kcmd.status().map(|s| s.success()).unwrap_or(false);
+                    if ok && fs::metadata(&kit_tmp).map(|m| m.len() > 2).unwrap_or(false) {
+                        let _ = fs::set_permissions(&kit_tmp, fs::Permissions::from_mode(0o644));
+                        let _ = fs::rename(&kit_tmp, &kit_dest);
+                    } else {
+                        let _ = fs::remove_file(&kit_tmp);
+                    }
+                }
             }
         } else {
             let comp = detect_compression(spec, name_hint);
@@ -544,49 +576,7 @@ pub fn ensure_ssh_keypair(cfg: &Config) -> Result<(), String> {
 }
 
 pub fn fetch_all_artifacts(cfg: &Config, force: bool) -> Result<(), String> {
-    fs::create_dir_all(&cfg.state_dir)
-        .map_err(|e| format!("failed to create {}: {e}", cfg.state_dir.display()))?;
-    if let Some(log_dir) = cfg.console_log_file.parent() {
-        let _ = fs::create_dir_all(log_dir);
-    }
-    ensure_ssh_keypair(cfg)?;
-
-    if cfg.disk_image.needs_fetch() || cfg.disk_image.sha256.is_some() {
-        fetch_artifact(&cfg.disk_image, &cfg.resolved_disk_path(), &cfg.tools, force)?;
-    }
-    if cfg.kernel_collection.needs_fetch() || cfg.kernel_collection.sha256.is_some() {
-        fetch_artifact(
-            &cfg.kernel_collection,
-            &cfg.resolved_kc_path(),
-            &cfg.tools,
-            force,
-        )?;
-    }
-
-    // Pre-build combined initrd & snapshot lock file while running as state_dir owner
-    // so root `nix-daemon` external-build invocations never write inside state_dir.
-    if cfg.mode == Mode::ExternalBuilder {
-        let lock_path = external_builder::snapshot_lock_path(&cfg.external_builder.snapshot_dir);
-        if let Err(e) = sys::ensure_readable_lock_file(&lock_path) {
-            eprintln!(
-                "orchard(fetch): warning: failed to initialize {}: {e}",
-                lock_path.display()
-            );
-        }
-    }
-    if cfg.resolved_disk_path().is_file()
-        && cfg.resolved_kc_path().is_file()
-        && cfg.tools.guest_base_initrd.is_file()
-    {
-        if let Err(e) = ch::prepare_combined_initrd(
-            &cfg.tools.guest_base_initrd,
-            &cfg.resolved_kc_path(),
-            &cfg.initrd_cache_dir(),
-        ) {
-            eprintln!("orchard(fetch): warning: failed to pre-build combined initrd: {e}");
-        }
-    }
-    Ok(())
+    provision::provision_all(cfg, force, |_, _| {})
 }
 
 #[cfg(test)]
@@ -658,8 +648,11 @@ mod tests {
             xz: "xz".into(),
             gzip: "gzip".into(),
             bzip2: "bzip2".into(),
+            ipsw: "ipsw".into(),
+            sgdisk: "sgdisk".into(),
             guest_kernel: PathBuf::new(),
             guest_base_initrd: PathBuf::new(),
+            provision_initrd: PathBuf::new(),
         };
 
         let spec = ArtifactSpec {
@@ -740,8 +733,11 @@ mod tests {
             xz: "xz".into(),
             gzip: "gzip".into(),
             bzip2: "bzip2".into(),
+            ipsw: "ipsw".into(),
+            sgdisk: "sgdisk".into(),
             guest_kernel: PathBuf::new(),
             guest_base_initrd: PathBuf::new(),
+            provision_initrd: PathBuf::new(),
         };
 
         let spec = ArtifactSpec {

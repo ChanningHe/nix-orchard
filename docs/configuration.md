@@ -1,21 +1,22 @@
 # Configuration Reference
 
-`nix-orchard` is configured declaratively via the NixOS module `services.nix-orchard`. On rebuild, NixOS generates an immutable `/etc/nix-orchard/config.json` and runs `nix-orchard.service` under a dedicated unprivileged `nix-orchard` user.
+`nix-orchard` is configured declaratively via the NixOS module `services.nix-orchard`. On rebuild, NixOS generates an immutable `/etc/nix-orchard/config.json` and runs `nix-orchard.service` under an unprivileged `nix-orchard` user.
 
 ## Core Options
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `enable` | bool | `false` | Enable the `nix-orchard` service and install the `orchard` CLI |
-| `mode` | `"ssh-ng"` \| `"external-builder"` | `"ssh-ng"` | Nix integration mode |
+| `enable` | bool | `false` | Enable `nix-orchard.service` and install the `orchard` CLI |
+| `mode` | `"external-builder"` \| `"ssh-ng"` | `"external-builder"` | Nix integration mode |
+| `acceptAppleLicense` | bool | `false` | Acknowledge compliance with Apple's macOS SLA; required only when `diskImage = null` and `provisioning.ipswPath = null` |
 | `backend` | `"cloud-hypervisor"` \| `"qemu"` | `"cloud-hypervisor"` | KVM VMM backend (`external-builder` requires `cloud-hypervisor`) |
-| `diskImage` | path, URL, or attrset | *(required)* | macOS HFS+ disk image source |
-| `kernelCollection` | path, URL, or attrset | *(required)* | `xnulinux` KernelCollection (`kc-free.bin` or `kc-apple.bin`) |
-| `rootUuid` | string | *(required)* | GPT partition UUID of the macOS root volume |
-| `cpus` | positive int | `8` | vCPUs dedicated to hosted macOS (KVM adds +2 for host Linux wrapper) |
+| `diskImage` | null, path, URL, or attrset | `null` | macOS HFS+ disk image source; `null` enables automatic provisioning in `external-builder` mode |
+| `kernelCollection` | path, URL, or attrset | pinned `kc-free.bin` | `xnulinux` KernelCollection; defaults to the SHA-256-verified open-source `apple-kc-kit.tar.gz` release |
+| `rootUuid` | string \| null | `null` | Optional GPT partition UUID; when `null`, auto-detected from GPT partition 1 of `diskImage` |
+| `cpus` | positive int | `8` | vCPUs dedicated to hosted macOS (KVM adds +2 for the host Linux wrapper) |
 | `memoryGiB` | positive int | `12` | RAM (GiB) exposed to macOS; CMA/FKI/VM pools are sized automatically |
 | `bootArgs` | string | mode-dependent | Extra XNU `boot-args` passed to `xnu.ko` |
-| `stateDir` | string | `"/var/lib/nix-orchard"` | Cache for fetched images, overlays, snapshots, and generated SSH keys |
+| `stateDir` | string | `"/var/lib/nix-orchard"` | Cache for fetched/provisioned images, overlays, snapshots, and generated SSH keys |
 | `consoleLogFile` | string | `"/var/log/nix-orchard/console.log"` | Serial console log path |
 
 ### Artifact Source Format (`diskImage` & `kernelCollection`)
@@ -33,6 +34,18 @@ Pass either a string (local path or `http(s)://`/`file://` URL) or an attribute 
 }
 ```
 
+## Automatic Provisioning Options (`provisioning.*`)
+
+Used when `mode = "external-builder"` and `diskImage = null`:
+
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `provisioning.ipswUrl` | string \| null | `null` | Override the Apple IPSW URL (defaults to the version-matched `"ipsw"` URL in `apple-kc-kit`'s `kit.json`) |
+| `provisioning.ipswPath` | string \| null | `null` | Local `.ipsw` or extracted `RestoreRamDisk` `.dmg`/`.raw` file for offline provisioning |
+| `provisioning.ramdiskSha256` | string \| null | `null` | Optional SHA-256 checksum (hex or Nix SRI) verified on the extracted `RestoreRamDisk` |
+| `provisioning.imageSizeMiB` | positive int | `1536` | Size (MiB) of the auto-provisioned thin HFS+ disk image |
+| `provisioning.nopac` | `"auto"` \| `"always"` \| `"never"` | `"auto"` | Whether to run `rewrite-macho-tree` (`"auto"` checks `/proc/cpuinfo` for `paca`) |
+
 ## `external-builder` Options (`mode = "external-builder"`)
 
 | Option | Type | Default | Description |
@@ -42,26 +55,20 @@ Pass either a string (local path or `http(s)://`/`file://` URL) or an attribute 
 | `externalBuilder.timeoutSeconds` | positive int | `3600` | Per-derivation build timeout |
 | `externalBuilder.restoreMode` | `"auto"` \| `"copy"` \| `"ondemand"` | `"auto"` | Cloud Hypervisor snapshot memory restore strategy |
 
-> [!TIP]
-> Keep `lifecycle.snapshot.enable = true` (the default) and run `sudo orchard snapshot` after deploying so each derivation restores in ~0.9 s instead of cold-booting.
-
-## `ssh-ng` Options (`mode = "ssh-ng"`)
-
-### Lifecycle & Warm Snapshots (`lifecycle.*`)
+## Lifecycle & Warm Snapshots (`lifecycle.*`)
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `lifecycle.mode` | `"persistent"` \| `"ephemeral"` | `"persistent"` | Run continuously, or wake on first SSH connection and tear down when idle |
-| `lifecycle.idleTimeoutSeconds` | positive int | `180` | Idle seconds before tearing down an ephemeral VM and wiping its overlay |
-| `lifecycle.bootTimeoutSeconds` | positive int | `90` | Maximum seconds to wait for guest `sshd` on wake |
-| `lifecycle.internalSshPort` | port | `12222` | Internal loopback port between `orchard daemon` and the VMM |
-| `lifecycle.snapshot.enable` | bool | `true` | Use Cloud Hypervisor warm snapshot restore if available |
-| `lifecycle.snapshot.memoryRestoreMode` | `"auto"` \| `"ondemand"` \| `"copy"` | `"ondemand"` | Snapshot memory restore mode (`ondemand` falls back to `copy` if `userfaultfd` is restricted) |
-| `lifecycle.snapshot.syncClockOnWake` | bool | `true` | Sync macOS wall clock over SSH immediately after snapshot wake |
+| `lifecycle.mode` | `"persistent"` \| `"ephemeral"` | `"persistent"` | VM lifecycle for `mode = "ssh-ng"` |
+| `lifecycle.idleTimeoutSeconds` | positive int | `180` | Idle seconds before tearing down an ephemeral `ssh-ng` VM |
+| `lifecycle.bootTimeoutSeconds` | positive int | `90` | Maximum seconds to wait for guest `sshd` on wake (`ssh-ng`) |
+| `lifecycle.internalSshPort` | port | `12222` | Internal loopback port between `orchard daemon` and the VMM (`ssh-ng` ephemeral) |
+| `lifecycle.snapshot.enable` | bool | `true` | Use Cloud Hypervisor warm snapshot restore when available |
+| `lifecycle.snapshot.autoWarm` | bool | `true` | Automatically capture a warm snapshot in the background on daemon startup if missing or stale |
+| `lifecycle.snapshot.memoryRestoreMode` | `"auto"` \| `"ondemand"` \| `"copy"` | `"ondemand"` | Snapshot memory restore mode (`ssh-ng` ephemeral; falls back to `copy` if `userfaultfd` is restricted) |
+| `lifecycle.snapshot.syncClockOnWake` | bool | `true` | Sync macOS wall clock over SSH immediately after snapshot wake (`ssh-ng` ephemeral) |
 
-`lifecycle.mode = "ephemeral"` requires `networking.mode = "user"` and `storage.mode = "overlay"`.
-
-### SSH & Nix Registration (`ssh.*`, `nix.*`)
+## `ssh-ng` Options (`ssh.*`, `nix.*`)
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -80,7 +87,7 @@ Pass either a string (local path or `http(s)://`/`file://` URL) or an attribute 
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `storage.mode` | `"overlay"` \| `"direct"` | `"overlay"` | `overlay` creates a CoW overlay (reflink raw on ZFS/Btrfs/XFS, QCOW2 v3 fallback); `direct` mounts the base image read-write |
+| `storage.mode` | `"overlay"` \| `"direct"` | `"overlay"` | `overlay` creates a CoW overlay (`FICLONE` reflink or QCOW2 v3 fallback); `direct` mounts the base image read-write |
 | `storage.cacheMode` | `"writeback"` \| `"writethrough"` \| `"none"` | `"writeback"` | Disk cache mode for `backend = "qemu"` |
 | `storage.extraStoreDiskSizeGiB` | positive int \| null | `null` | Attach a persistent `/dev/vdb` disk for `/nix` store data (`ssh-ng` mode) |
 | `networking.mode` | `"user"` \| `"tap"` | `"user"` | `user` uses rootless `passt` (or SLIRP on QEMU); `tap` attaches to an existing host TAP interface |
@@ -101,7 +108,7 @@ Pass either a string (local path or `http(s)://`/`file://` URL) or an attribute 
 `nix-orchard.service` runs as `User = "nix-orchard"`, `Group = "nix-orchard"` with `SupplementaryGroups = [ "kvm" ]` (and `CAP_NET_ADMIN` only when `networking.mode = "tap"`):
 
 - **Secrets:** Files referenced by `diskImage.headersFile`, `kernelCollection.headersFile`, or `ssh.privateKeyFile` (e.g. agenix / sops-nix) must be readable by `nix-orchard` (`owner = "nix-orchard"` or `group = "nix-orchard"` with `0440`).
-- **Local images:** Local `diskImage.path` and `kernelCollection.path` files must be readable by `nix-orchard`.
+- **Local files:** Any local `diskImage.path`, `kernelCollection.path`, or `provisioning.ipswPath` must be readable by `nix-orchard`.
 - **CLI access:** `/run/nix-orchard/control.sock` has permissions `0660` (`nix-orchard:nix-orchard`). Run daemon-control commands (`orchard status`, `snapshot`, `sleep`) with `sudo`, or add your user to `users.groups.nix-orchard.members`.
 
 ## Advanced Memory Tuning (`advanced.*`)
@@ -118,7 +125,7 @@ Override any of these individually under `services.nix-orchard.advanced.{vmVcpus
 
 ## Standalone CLI Usage
 
-Outside NixOS, or for testing an alternate configuration, pass a custom config file via `--config` or `ORCHARD_CONFIG`:
+Pass a custom config file via `--config` or `ORCHARD_CONFIG`:
 
 ```bash
 orchard --config ./my-orchard.json doctor --json

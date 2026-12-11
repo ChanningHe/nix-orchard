@@ -1,0 +1,226 @@
+# Pure-Nix build-time Cloud Hypervisor provisioning initramfs for nix-orchard.
+#
+# Produces an immutable, reproducible compressed newc cpio initramfs
+# (`orchard-provision-initrd.cpio.gz`) used by `orchard` to convert an Apple
+# RestoreRamDisk APFS container (/dev/vda, ro) into a bootable Journaled HFS+
+# thin external-builder root disk (/dev/vdb1, rw) inside a short-lived
+# unprivileged KVM helper VM (zero QEMU, zero host root, zero host FUSE).
+#
+# Runtime kernel cmdline parameters parsed by /init:
+#   orchard.nopac=<0|1>   (default: 1; runs rewrite-macho-tree on /dst when 1)
+{ pkgs, guestKernel, guestTools, rewriteMachoTree }:
+
+let
+  modDir = "${guestKernel.modules}/lib/modules/${guestKernel.modDirVersion}/kernel";
+
+  initScript = ''
+    #!/bin/sh
+    export PATH=/bin
+
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+    if [ -c /dev/console ]; then
+      exec >/dev/console 2>&1
+    elif [ -c /dev/ttyAMA0 ]; then
+      exec >/dev/ttyAMA0 2>&1
+    fi
+
+    NOPAC=1
+    set -f
+    for tok in $(cat /proc/cmdline); do
+      case "$tok" in
+        orchard.nopac=*)
+          NOPAC="''${tok#orchard.nopac=}"
+          ;;
+      esac
+    done
+    set +f
+
+    fail() {
+      echo "orchard-provision: FATAL: $1"
+      dmesg | tail -n 30
+      poweroff -f
+    }
+
+    insmod /lib/modules/fuse.ko || fail "insmod fuse.ko failed"
+    insmod /lib/modules/cdrom.ko 2>/dev/null || true
+    insmod /lib/modules/nls_utf8.ko || fail "insmod nls_utf8.ko failed"
+    insmod /lib/modules/hfsplus.ko || fail "insmod hfsplus.ko failed"
+
+    i=0
+    while [ "$i" -lt 100 ]; do
+      if [ -b /dev/vda ] && [ -b /dev/vdb1 ] && [ -c /dev/fuse ]; then
+        break
+      fi
+      sleep 0.1
+      i=$((i + 1))
+    done
+    [ -b /dev/vda ] || fail "/dev/vda (APFS source) not found"
+    [ -b /dev/vdb1 ] || fail "/dev/vdb1 (target HFS+ partition) not found"
+    [ -c /dev/fuse ] || fail "/dev/fuse not found"
+
+    echo "orchard-provision: mounting APFS source (/dev/vda)..."
+    /bin/apfs-fuse /dev/vda /src || fail "apfs-fuse mount failed"
+
+    i=0
+    while [ "$i" -lt 50 ]; do
+      if [ -d /src/System ] || [ -e /src/sbin/launchd ] || [ -d /src/root/System ]; then
+        break
+      fi
+      sleep 0.1
+      i=$((i + 1))
+    done
+    SRC_ROOT=""
+    if [ -d /src/System ]; then
+      SRC_ROOT="/src"
+    elif [ -d /src/root/System ]; then
+      SRC_ROOT="/src/root"
+    else
+      echo "orchard-provision: /src contents:"
+      ls -la /src 2>&1 || true
+      fail "APFS rootfs missing /System"
+    fi
+
+    echo "orchard-provision: formatting /dev/vdb1 as Journaled HFS+..."
+    /bin/mkfs.hfsplus -J -v macOS /dev/vdb1 || fail "mkfs.hfsplus failed"
+    mount -t hfsplus -o rw,force /dev/vdb1 /dst || fail "mount hfsplus failed"
+
+    echo "orchard-provision: copying macOS rootfs from $SRC_ROOT to HFS+..."
+    cp -a "$SRC_ROOT/." /dst/ || fail "cp rootfs failed"
+
+    if [ "$NOPAC" = "1" ]; then
+      echo "orchard-provision: rewriting arm64e Mach-O binaries for non-PAC CPU..."
+      /bin/rewrite-macho-tree /dst || fail "rewrite-macho-tree failed"
+    else
+      echo "orchard-provision: skipping PAC rewrite (orchard.nopac=$NOPAC)"
+    fi
+
+    echo "orchard-provision: installing external-builder guest tools & LaunchDaemon..."
+    mkdir -p /dst/System/Library/LaunchDaemons \
+             /dst/sbin \
+             /dst/private/etc \
+             /dst/private/var/orchard \
+             /dst/nix/store \
+             /dst/build || fail "mkdir mountpoints failed"
+
+    cp -a /overlay/. /dst/ || fail "cp overlay failed"
+    chown -R 0:0 /dst || fail "chown rootfs failed"
+    chmod 0755 /dst/sbin/orchard-ifconfig /dst/sbin/orchard-mount-nfs /dst/sbin/orchard-ext-ctl \
+               /dst/private/etc/orchard-ext-init.sh || fail "chmod guest tools failed"
+    chmod 0644 /dst/System/Library/LaunchDaemons/*.plist 2>/dev/null || true
+
+    sync
+    umount /dst || fail "umount /dst failed"
+    umount /src 2>/dev/null || true
+    sync
+
+    echo "=== ORCHARD PROVISION OK ==="
+    poweroff -f
+  '';
+in
+pkgs.runCommand "orchard-provision-initrd.cpio.gz" {
+  nativeBuildInputs = [
+    pkgs.cpio
+    pkgs.gzip
+    pkgs.xz
+    pkgs.zstd
+    pkgs.findutils
+    pkgs.gnused
+    pkgs.gnugrep
+    pkgs.coreutils
+    pkgs.glibc.bin
+    pkgs.patchelf
+  ];
+} ''
+  set -euo pipefail
+  ROOT="$PWD/root"
+  mkdir -p "$ROOT"/{bin,lib/modules,proc,sys,dev,src,dst,tmp}
+  mkdir -p "$ROOT/overlay/sbin" \
+           "$ROOT/overlay/private/etc" \
+           "$ROOT/overlay/System/Library/LaunchDaemons"
+
+  cp "${pkgs.pkgsStatic.busybox}/bin/busybox" "$ROOT/bin/busybox"
+  chmod 0755 "$ROOT/bin/busybox"
+  for cmd in sh insmod mount umount cp mkdir chown chmod sync ls cat echo dmesg \
+             tail sleep poweroff rm test printf kill; do
+    ln -s busybox "$ROOT/bin/$cmd"
+  done
+
+  copy_elf_with_deps() {
+    local src="$1"
+    local dst="$2"
+    cp "$src" "$dst"
+    chmod 0755 "$dst"
+    local interp
+    interp=$(patchelf --print-interpreter "$src" 2>/dev/null || true)
+    if [ -n "$interp" ] && [ -e "$interp" ]; then
+      mkdir -p "$ROOT$(dirname "$interp")"
+      cp -L "$interp" "$ROOT$interp"
+      chmod 0755 "$ROOT$interp"
+    fi
+    while IFS= read -r lib; do
+      [ -z "$lib" ] && continue
+      if [ -e "$lib" ]; then
+        mkdir -p "$ROOT$(dirname "$lib")"
+        cp -L "$lib" "$ROOT$lib"
+        chmod 0755 "$ROOT$lib"
+      fi
+    done < <(ldd "$src" | grep -o '/nix/store/[^ ]*' | sort -u)
+  }
+
+  copy_elf_with_deps "${pkgs.apfs-fuse}/bin/apfs-fuse" "$ROOT/bin/apfs-fuse"
+  copy_elf_with_deps "${pkgs.fuse3}/bin/fusermount3" "$ROOT/bin/fusermount3"
+  copy_elf_with_deps "${pkgs.hfsprogs}/bin/mkfs.hfsplus" "$ROOT/bin/mkfs.hfsplus"
+  copy_elf_with_deps "${rewriteMachoTree}/bin/rewrite-macho-tree" "$ROOT/bin/rewrite-macho-tree"
+
+  decompress_mod() {
+    local rel="$1"
+    local name="$2"
+    local dst="$ROOT/lib/modules/$name"
+    if [ -f "${modDir}/$rel.xz" ]; then
+      xz -dc "${modDir}/$rel.xz" > "$dst"
+    elif [ -f "${modDir}/$rel.zst" ]; then
+      zstd -dc "${modDir}/$rel.zst" > "$dst"
+    elif [ -f "${modDir}/$rel" ]; then
+      cp "${modDir}/$rel" "$dst"
+    else
+      echo "ERROR: missing kernel module ${modDir}/$rel{,.xz,.zst}" >&2
+      exit 1
+    fi
+    chmod 0644 "$dst"
+  }
+
+  decompress_mod "fs/fuse/fuse.ko" "fuse.ko"
+  decompress_mod "drivers/cdrom/cdrom.ko" "cdrom.ko"
+  decompress_mod "fs/nls/nls_utf8.ko" "nls_utf8.ko"
+  decompress_mod "fs/hfsplus/hfsplus.ko" "hfsplus.ko"
+
+  # Bake external-builder Darwin guest tools & LaunchDaemon into /overlay/
+  cp "${guestTools}/bin/orchard-ifconfig" "$ROOT/overlay/sbin/orchard-ifconfig"
+  cp "${guestTools}/bin/orchard-mount-nfs" "$ROOT/overlay/sbin/orchard-mount-nfs"
+  cp "${guestTools}/bin/orchard-ext-ctl" "$ROOT/overlay/sbin/orchard-ext-ctl"
+  cp "${./external/orchard-ext-init.sh}" "$ROOT/overlay/private/etc/orchard-ext-init.sh"
+  cp "${./external/com.nix-orchard.external.plist}" \
+     "$ROOT/overlay/System/Library/LaunchDaemons/com.nix-orchard.external.plist"
+
+  chmod 0755 "$ROOT/overlay/sbin/orchard-ifconfig" \
+             "$ROOT/overlay/sbin/orchard-mount-nfs" \
+             "$ROOT/overlay/sbin/orchard-ext-ctl" \
+             "$ROOT/overlay/private/etc/orchard-ext-init.sh"
+  chmod 0644 "$ROOT/overlay/System/Library/LaunchDaemons/com.nix-orchard.external.plist"
+
+  cat > "$ROOT/init" <<'INIT_EOF'
+${initScript}
+INIT_EOF
+  chmod 0755 "$ROOT/init"
+  "$ROOT/bin/busybox" sh -n "$ROOT/init"
+
+  find "$ROOT" -exec touch -h -d @0 {} +
+  (
+    cd "$ROOT"
+    find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort | \
+      cpio -o -H newc -R 0:0 --reproducible --quiet | \
+      gzip -n -9 > "$out"
+  )
+''

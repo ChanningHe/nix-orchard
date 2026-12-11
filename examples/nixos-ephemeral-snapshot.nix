@@ -8,6 +8,7 @@
 {
   services.nix-orchard = {
     enable = true;
+    mode = "ssh-ng";
     backend = "cloud-hypervisor";
 
     cpus = 16;

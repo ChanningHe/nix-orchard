@@ -335,7 +335,8 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-pub fn build_guest_cmdline(cfg: &Config, quiet_console: bool) -> String {
+pub fn build_guest_cmdline(cfg: &Config, quiet_console: bool) -> Result<String, String> {
+    let root_uuid = cfg.effective_root_uuid()?;
     let cma_arg = cfg.resources.cma_kernel_arg();
     let quiet_flag = if quiet_console { 1 } else { 0 };
     let bootargs_param =
@@ -359,14 +360,14 @@ pub fn build_guest_cmdline(cfg: &Config, quiet_console: bool) -> String {
         "loglevel=7"
     };
     // Pass orchard.* parameters on kernel cmdline matching image/mk-guest-initrd.nix
-    format!(
+    Ok(format!(
         "console=ttyAMA0 {cma_arg} ipv6.disable=1 rdinit=/init {log_part} orchard.fki_mb={} orchard.xnu_mb={} orchard.xnu_cpus={} orchard.root_uuid={} orchard.quiet={} {bootargs_param}",
         cfg.resources.fki_reserve_mib,
         cfg.resources.xnu_ram_mib,
         cfg.resources.cpus,
-        cfg.root_uuid,
+        root_uuid,
         quiet_flag,
-    )
+    ))
 }
 
 pub struct ChColdParams<'a> {
@@ -413,7 +414,7 @@ pub fn start_cloud_hypervisor_cold(
         format!("size={}M", cfg.resources.vm_memory_mib)
     };
 
-    let cmdline = build_guest_cmdline(cfg, params.quiet_console);
+    let cmdline = build_guest_cmdline(cfg, params.quiet_console)?;
 
     let mut cmd = Command::new(&cfg.tools.cloud_hypervisor);
     cmd.args([
@@ -546,7 +547,7 @@ pub fn start_qemu_cold(
         (base_disk, "raw")
     };
 
-    let cmdline = build_guest_cmdline(cfg, false);
+    let cmdline = build_guest_cmdline(cfg, false)?;
 
     let mut cmd = Command::new(&cfg.tools.qemu);
     cmd.args([
@@ -731,13 +732,13 @@ mod tests {
         )
         .unwrap();
 
-        let quiet_cmd = build_guest_cmdline(&cfg, true);
+        let quiet_cmd = build_guest_cmdline(&cfg, true).unwrap();
         assert_eq!(
             quiet_cmd,
             "console=ttyAMA0 cma=4608M@4G ipv6.disable=1 rdinit=/init quiet loglevel=4 orchard.fki_mb=4096 orchard.xnu_mb=3584 orchard.xnu_cpus=4 orchard.root_uuid=11111111-2222-3333-4444-555555555555 orchard.quiet=1 orchard.bootargs=amfi_get_out_of_my_way=1+cs_enforcement_disable=1+lp-sip0=2050"
         );
 
-        let debug_cmd = build_guest_cmdline(&cfg, false);
+        let debug_cmd = build_guest_cmdline(&cfg, false).unwrap();
         assert!(debug_cmd.contains("loglevel=7"));
         assert!(!debug_cmd.contains(" quiet "));
         assert!(debug_cmd.contains("orchard.quiet=0"));
@@ -751,7 +752,7 @@ mod tests {
         // boot_args containing '+' or '"' must fall back to orchard.bootargs_b64=
         let mut cfg_special = cfg;
         cfg_special.resources.boot_args = r#"a+b "quoted""#.to_string();
-        let b64_cmd = build_guest_cmdline(&cfg_special, true);
+        let b64_cmd = build_guest_cmdline(&cfg_special, true).unwrap();
         assert!(b64_cmd.contains("orchard.bootargs_b64="));
         assert!(!b64_cmd.contains("orchard.bootargs="));
     }

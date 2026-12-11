@@ -306,8 +306,39 @@ pub struct LifecycleConfig {
     pub boot_timeout_sec: u64,
     pub internal_ssh_port: u16,
     pub snapshot_enable: bool,
+    pub snapshot_auto_warm: bool,
     pub restore_mode: RestoreMode,
     pub sync_clock_on_wake: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoPacMode {
+    Auto,
+    Always,
+    Never,
+}
+
+impl NoPacMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(NoPacMode::Auto),
+            "always" => Ok(NoPacMode::Always),
+            "never" => Ok(NoPacMode::Never),
+            other => Err(format!(
+                "invalid provisioning.nopac '{other}' (expected 'auto', 'always', or 'never')"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisioningConfig {
+    pub enabled: bool,
+    pub ipsw_url: Option<String>,
+    pub ipsw_path: Option<PathBuf>,
+    pub ramdisk_sha256: Option<String>,
+    pub image_size_mib: u64,
+    pub nopac: NoPacMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,8 +364,11 @@ pub struct ToolPaths {
     pub xz: String,
     pub gzip: String,
     pub bzip2: String,
+    pub ipsw: String,
+    pub sgdisk: String,
     pub guest_kernel: PathBuf,
     pub guest_base_initrd: PathBuf,
+    pub provision_initrd: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,14 +380,15 @@ pub struct Config {
     pub runtime_dir: PathBuf,
     pub control_socket: PathBuf,
     pub console_log_file: PathBuf,
-    pub disk_image: ArtifactSpec,
+    pub disk_image: Option<ArtifactSpec>,
     pub kernel_collection: ArtifactSpec,
-    pub root_uuid: String,
+    pub root_uuid: Option<String>,
     pub resources: Resources,
     pub storage: StorageConfig,
     pub networking: NetworkConfig,
     pub ssh: SshConfig,
     pub lifecycle: LifecycleConfig,
+    pub provisioning: ProvisioningConfig,
     pub external_builder: ExternalBuilderConfig,
     pub tools: ToolPaths,
 }
@@ -397,7 +432,7 @@ impl Config {
 
         let mode = match opt_str(&root, "mode") {
             Some(s) => Mode::parse(s)?,
-            None => Mode::SshNg,
+            None => Mode::ExternalBuilder,
         };
         let backend = match opt_str(&root, "backend") {
             Some(s) => Backend::parse(s)?,
@@ -414,18 +449,20 @@ impl Config {
             opt_str(&root, "console_log_file").unwrap_or("/var/log/nix-orchard/console.log"),
         );
 
-        let disk_image = root
-            .get("disk_image")
-            .ok_or_else(|| "missing required 'disk_image'".to_string())
-            .and_then(|v| ArtifactSpec::from_json(v, "disk_image"))?;
+        let disk_image = match root.get("disk_image") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) if s.is_empty() || s == "auto" => None,
+            Some(v) => Some(ArtifactSpec::from_json(v, "disk_image")?),
+        };
         let kernel_collection = root
             .get("kernel_collection")
             .ok_or_else(|| "missing required 'kernel_collection'".to_string())
             .and_then(|v| ArtifactSpec::from_json(v, "kernel_collection"))?;
 
-        let root_uuid = opt_str(&root, "root_uuid")
-            .unwrap_or("11111111-2222-3333-4444-555555555555")
-            .to_string();
+        let root_uuid = match opt_str(&root, "root_uuid") {
+            Some(s) if s != "auto" => Some(s.to_string()),
+            _ => None,
+        };
 
         let res = root.get("resources").unwrap_or(&JsonValue::Null);
         let cpus = res.get_u32("cpus").unwrap_or(8);
@@ -504,11 +541,25 @@ impl Config {
             boot_timeout_sec: lc.get_u64("boot_timeout_sec").unwrap_or(90),
             internal_ssh_port: lc.get_u16("internal_ssh_port").unwrap_or(12222),
             snapshot_enable: lc.get_bool("snapshot_enable").unwrap_or(true),
+            snapshot_auto_warm: lc.get_bool("snapshot_auto_warm").unwrap_or(true),
             restore_mode: match opt_str(lc, "restore_mode") {
                 Some(s) => RestoreMode::parse(s)?,
                 None => RestoreMode::Auto,
             },
             sync_clock_on_wake: lc.get_bool("sync_clock_on_wake").unwrap_or(true),
+        };
+
+        let prov = root.get("provisioning").unwrap_or(&JsonValue::Null);
+        let provisioning = ProvisioningConfig {
+            enabled: prov.get_bool("enabled").unwrap_or(disk_image.is_none()),
+            ipsw_url: opt_str(prov, "ipsw_url").map(String::from),
+            ipsw_path: opt_str(prov, "ipsw_path").map(PathBuf::from),
+            ramdisk_sha256: opt_str(prov, "ramdisk_sha256").map(String::from),
+            image_size_mib: prov.get_u64("image_size_mib").unwrap_or(1536).max(512),
+            nopac: match opt_str(prov, "nopac") {
+                Some(s) => NoPacMode::parse(s)?,
+                None => NoPacMode::Auto,
+            },
         };
 
         let eb = root.get("external_builder").unwrap_or(&JsonValue::Null);
@@ -542,8 +593,11 @@ impl Config {
             xz: opt_str(t, "xz").unwrap_or("xz").to_string(),
             gzip: opt_str(t, "gzip").unwrap_or("gzip").to_string(),
             bzip2: opt_str(t, "bzip2").unwrap_or("bzip2").to_string(),
+            ipsw: opt_str(t, "ipsw").unwrap_or("ipsw").to_string(),
+            sgdisk: opt_str(t, "sgdisk").unwrap_or("sgdisk").to_string(),
             guest_kernel: PathBuf::from(opt_str(t, "guest_kernel").unwrap_or("")),
             guest_base_initrd: PathBuf::from(opt_str(t, "guest_base_initrd").unwrap_or("")),
+            provision_initrd: PathBuf::from(opt_str(t, "provision_initrd").unwrap_or("")),
         };
 
         let cfg = Config {
@@ -562,6 +616,7 @@ impl Config {
             networking,
             ssh,
             lifecycle,
+            provisioning,
             external_builder,
             tools,
         };
@@ -570,8 +625,20 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.disk_image.path.is_some() == self.disk_image.url.is_some() {
-            return Err("disk_image must set exactly one of 'path' or 'url'".into());
+        match &self.disk_image {
+            Some(spec) => {
+                if spec.path.is_some() == spec.url.is_some() {
+                    return Err("disk_image must set exactly one of 'path' or 'url'".into());
+                }
+            }
+            None => {
+                if self.mode != Mode::ExternalBuilder || !self.provisioning.enabled {
+                    return Err(
+                        "disk_image is required unless mode = 'external-builder' with provisioning enabled"
+                            .into(),
+                    );
+                }
+            }
         }
         if self.kernel_collection.path.is_some() == self.kernel_collection.url.is_some() {
             return Err("kernel_collection must set exactly one of 'path' or 'url'".into());
@@ -606,13 +673,17 @@ impl Config {
     }
 
     pub fn resolved_disk_path(&self) -> PathBuf {
-        if self.disk_image.needs_fetch() {
-            self.state_dir.join("base-disk.img")
-        } else {
-            self.disk_image
-                .path
-                .clone()
-                .unwrap_or_else(|| self.state_dir.join("base-disk.img"))
+        match &self.disk_image {
+            None => self.state_dir.join("base-disk.img"),
+            Some(spec) => {
+                if spec.needs_fetch() {
+                    self.state_dir.join("base-disk.img")
+                } else {
+                    spec.path
+                        .clone()
+                        .unwrap_or_else(|| self.state_dir.join("base-disk.img"))
+                }
+            }
         }
     }
 
@@ -625,6 +696,20 @@ impl Config {
                 .clone()
                 .unwrap_or_else(|| self.state_dir.join("kernel-collection.bin"))
         }
+    }
+
+    pub fn resolved_kit_json_path(&self) -> PathBuf {
+        self.state_dir.join("kernel-collection.kit.json")
+    }
+
+    /// Return the configured `root_uuid` (uppercased for XNU IOKit GPTSCHEME
+    /// case-sensitive matching), or auto-detect GPT partition 1's GUID from
+    /// `resolved_disk_path()`.
+    pub fn effective_root_uuid(&self) -> Result<String, String> {
+        if let Some(u) = &self.root_uuid {
+            return Ok(u.to_ascii_uppercase());
+        }
+        crate::storage::read_gpt_partition_uuid(&self.resolved_disk_path())
     }
 
     pub fn effective_ssh_key(&self) -> PathBuf {
@@ -656,6 +741,9 @@ impl Config {
         let kc_sig = file_stat_sig(&self.resolved_kc_path());
         let kern_sig = file_stat_sig(&self.tools.guest_kernel);
         let initrd_sig = file_stat_sig(&self.tools.guest_base_initrd);
+        let eff_uuid = self
+            .effective_root_uuid()
+            .unwrap_or_else(|_| "auto".to_string());
         format!(
             "v3|mode={}|disk={}|kc={}|kernel={}:{}|initrd={}:{}|uuid={}|vcpus={}|cpus={}|mem={}|cma={}|fki_r={}|xnu_r={}|net={}|store={}|args={}",
             self.mode.as_str(),
@@ -665,7 +753,7 @@ impl Config {
             kern_sig,
             self.tools.guest_base_initrd.display(),
             initrd_sig,
-            self.root_uuid,
+            eff_uuid,
             self.resources.vm_vcpus,
             self.resources.cpus,
             self.resources.vm_memory_mib,
@@ -728,6 +816,27 @@ mod tests {
         assert_eq!(
             cfg.resolved_disk_path(),
             PathBuf::from("/var/lib/nix-orchard/macos-ext.img")
+        );
+    }
+
+    #[test]
+    fn parses_auto_provision_external_builder_config() {
+        let minimal = r#"{
+          "version": 1,
+          "kernel_collection": {
+            "url": "https://example.invalid/apple-kc-kit.tar.gz",
+            "extract_member": "apple-kc-kit/kc-free.bin"
+          }
+        }"#;
+        let cfg = Config::from_json_str(minimal).unwrap();
+        assert_eq!(cfg.mode, Mode::ExternalBuilder);
+        assert!(cfg.disk_image.is_none());
+        assert!(cfg.provisioning.enabled);
+        assert!(cfg.root_uuid.is_none());
+        assert!(cfg.lifecycle.snapshot_auto_warm);
+        assert_eq!(
+            cfg.resolved_disk_path(),
+            PathBuf::from("/var/lib/nix-orchard/base-disk.img")
         );
     }
 

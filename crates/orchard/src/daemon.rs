@@ -7,6 +7,7 @@ use crate::config::{Backend, Config, LifecycleMode, Mode, NetMode, StorageMode};
 use crate::external_builder;
 use crate::fetch;
 use crate::json::JsonValue;
+use crate::provision;
 use crate::rpc;
 use crate::storage;
 use crate::sys::{self, FileLock};
@@ -259,9 +260,32 @@ impl SshVmManager {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ProvisionStatus {
+    phase: String,
+    detail: String,
+    error: Option<String>,
+    artifacts_ready: bool,
+    ready: bool,
+}
+
+impl ProvisionStatus {
+    fn new() -> Self {
+        Self {
+            phase: "starting".to_string(),
+            detail: "initializing artifacts".to_string(),
+            error: None,
+            artifacts_ready: false,
+            ready: false,
+        }
+    }
+}
+
 struct DaemonState {
     cfg: Config,
     started_at: Instant,
+    prov: Mutex<ProvisionStatus>,
+    prov_cv: Condvar,
     ext: Mutex<ExternalCoordinator>,
     ext_cv: Condvar,
     ssh_vm: Mutex<SshVmManager>,
@@ -276,12 +300,110 @@ impl DaemonState {
         Self {
             cfg,
             started_at: Instant::now(),
+            prov: Mutex::new(ProvisionStatus::new()),
+            prov_cv: Condvar::new(),
             ext: Mutex::new(ExternalCoordinator::new(max_slots)),
             ext_cv: Condvar::new(),
             ssh_vm: Mutex::new(SshVmManager::new()),
             ssh_cv: Condvar::new(),
             ssh_cmds: SshCmdQueue::new(),
             snapshot_in_progress: AtomicBool::new(false),
+        }
+    }
+
+    fn set_provision(&self, phase: &str, detail: &str) {
+        {
+            let mut p = self.prov.lock().unwrap();
+            p.phase = phase.to_string();
+            p.detail = detail.to_string();
+            p.error = None;
+        }
+        self.prov_cv.notify_all();
+        let _ = sys::sd_notify(&format!("STATUS=nix-orchard ({phase}): {detail}"));
+    }
+
+    fn mark_artifacts_ready(&self) {
+        {
+            let mut p = self.prov.lock().unwrap();
+            p.artifacts_ready = true;
+        }
+        self.prov_cv.notify_all();
+    }
+
+    fn mark_provision_ready(&self) {
+        {
+            let mut p = self.prov.lock().unwrap();
+            p.phase = "ready".to_string();
+            p.detail = "ready".to_string();
+            p.error = None;
+            p.artifacts_ready = true;
+            p.ready = true;
+        }
+        self.prov_cv.notify_all();
+        self.ext_cv.notify_all();
+        self.ssh_cv.notify_all();
+        let _ = sys::sd_notify(&format!(
+            "STATUS=nix-orchard daemon ready ({})",
+            self.cfg.mode.as_str()
+        ));
+    }
+
+    fn mark_provision_failed(&self, err: String) {
+        eprintln!("orchard(daemon): provisioning failed: {err}");
+        {
+            let mut p = self.prov.lock().unwrap();
+            p.phase = "failed".to_string();
+            p.detail = err.clone();
+            p.error = Some(err.clone());
+            p.ready = false;
+        }
+        self.prov_cv.notify_all();
+        self.ext_cv.notify_all();
+        self.ssh_cv.notify_all();
+        let _ = sys::sd_notify(&format!("STATUS=nix-orchard provisioning failed: {err}"));
+    }
+
+    fn is_ready(&self) -> bool {
+        self.prov.lock().unwrap().ready
+    }
+
+    fn wait_until_artifacts_ready(&self) -> Result<(), String> {
+        let mut p = self.prov.lock().unwrap();
+        loop {
+            if p.artifacts_ready {
+                return Ok(());
+            }
+            if let Some(err) = &p.error {
+                return Err(format!("daemon provisioning failed: {err}"));
+            }
+            if sys::shutdown_requested() {
+                return Err("daemon shutting down".into());
+            }
+            let (guard, _) = self
+                .prov_cv
+                .wait_timeout(p, Duration::from_millis(200))
+                .unwrap();
+            p = guard;
+        }
+    }
+
+    fn wait_until_ready(&self) -> Result<(), String> {
+        let mut p = self.prov.lock().unwrap();
+        loop {
+            if p.ready {
+                return Ok(());
+            }
+            if let Some(err) = &p.error {
+                return Err(format!("daemon provisioning failed: {err}"));
+            }
+            if sys::shutdown_requested() {
+                return Err("daemon shutting down".into());
+            }
+            let (guard, _) = self
+                .prov_cv
+                .wait_timeout(p, Duration::from_millis(200))
+                .unwrap();
+            p = guard;
         }
     }
 
@@ -902,11 +1024,21 @@ impl DaemonState {
                     })
                     .collect();
 
+                let prov = self.prov.lock().unwrap().clone();
+                let eff_uuid = self.cfg.effective_root_uuid().ok();
                 JsonValue::object([
                     ("mode", JsonValue::from("external-builder")),
                     ("backend", JsonValue::from(self.cfg.backend.as_str())),
                     ("daemon_running", JsonValue::from(true)),
                     ("uptime_sec", JsonValue::from(uptime_sec)),
+                    ("provisioning_phase", JsonValue::from(prov.phase.as_str())),
+                    ("provisioning_detail", JsonValue::from(prov.detail.as_str())),
+                    (
+                        "provisioning_error",
+                        JsonValue::from(prov.error.as_deref()),
+                    ),
+                    ("provisioning_ready", JsonValue::from(prov.ready)),
+                    ("root_uuid", JsonValue::from(eff_uuid.as_deref())),
                     ("active_builds", JsonValue::from(ext.active.len())),
                     ("max_concurrent_vms", JsonValue::from(ext.max_slots)),
                     ("active_jobs", JsonValue::Array(active_jobs)),
@@ -921,6 +1053,8 @@ impl DaemonState {
                 ])
             }
             Mode::SshNg => {
+                let prov = self.prov.lock().unwrap().clone();
+                let eff_uuid = self.cfg.effective_root_uuid().ok();
                 let mut mgr = self.ssh_vm.lock().unwrap();
                 let vm_pid = mgr.vm.as_mut().and_then(|v| {
                     if v.is_alive() {
@@ -941,6 +1075,14 @@ impl DaemonState {
                     ("lifecycle", JsonValue::from(self.cfg.lifecycle.mode.as_str())),
                     ("daemon_running", JsonValue::from(true)),
                     ("uptime_sec", JsonValue::from(uptime_sec)),
+                    ("provisioning_phase", JsonValue::from(prov.phase.as_str())),
+                    ("provisioning_detail", JsonValue::from(prov.detail.as_str())),
+                    (
+                        "provisioning_error",
+                        JsonValue::from(prov.error.as_deref()),
+                    ),
+                    ("provisioning_ready", JsonValue::from(prov.ready)),
+                    ("root_uuid", JsonValue::from(eff_uuid.as_deref())),
                     ("state", JsonValue::from(mgr.state.as_str())),
                     ("vm_pid", JsonValue::from(vm_pid)),
                     ("active_connections", JsonValue::from(mgr.active_conns)),
@@ -1123,6 +1265,10 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
             }
         }
         "snapshot" => {
+            if let Err(e) = state.wait_until_artifacts_ready() {
+                let _ = rpc::write_rpc_err(&mut stream, &e);
+                return;
+            }
             let Some(_snap_busy) = SnapshotBusyGuard::try_acquire(&state.snapshot_in_progress) else {
                 let _ = rpc::write_rpc_err(&mut stream, "snapshot capture already in progress");
                 return;
@@ -1164,6 +1310,10 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
                 .unwrap_or("unknown")
                 .to_string();
             let pid = req.get_i64("pid").unwrap_or(0) as i32;
+            if let Err(e) = state.wait_until_ready() {
+                let _ = rpc::write_rpc_err(&mut stream, &e);
+                return;
+            }
             let mut ext = state.ext.lock().unwrap();
             loop {
                 ext.reap_dead_slots();
@@ -1281,6 +1431,7 @@ fn handle_ephemeral_ssh_client(state: Arc<DaemonState>, client: TcpStream) {
     state.write_proxy_state_file();
 
     let res = (|| -> Result<(), String> {
+        state.wait_until_ready()?;
         state.send_ssh_wake()?;
         let target = format!("127.0.0.1:{}", state.cfg.lifecycle.internal_ssh_port);
         let upstream = TcpStream::connect(&target)
@@ -1435,6 +1586,9 @@ fn spawn_ssh_vm_supervisor(state: Arc<DaemonState>) {
                     }
                 }
                 LifecycleMode::Persistent => {
+                    if !state.is_ready() {
+                        continue;
+                    }
                     let should_launch = {
                         let mut mgr = state.ssh_vm.lock().unwrap();
                         if mgr.paused_for_snapshot {
@@ -1530,6 +1684,103 @@ fn spawn_ssh_ephemeral_proxy(state: Arc<DaemonState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Background bootstrap thread: fetches/provisions artifacts asynchronously
+/// after `READY=1` (so `nixos-rebuild switch` returns immediately) and captures
+/// an initial warm snapshot when `lifecycle.snapshot.autoWarm` is enabled.
+fn spawn_bootstrap_thread(state: Arc<DaemonState>) {
+    thread::spawn(move || {
+        let res = provision::provision_all(&state.cfg, false, |phase, detail| {
+            state.set_provision(phase, detail);
+        });
+        if let Err(e) = res {
+            state.mark_provision_failed(e);
+            return;
+        }
+        state.mark_artifacts_ready();
+
+        if sys::shutdown_requested() {
+            return;
+        }
+
+        if state.cfg.backend == Backend::CloudHypervisor
+            && state.cfg.lifecycle.snapshot_enable
+            && state.cfg.lifecycle.snapshot_auto_warm
+        {
+            match state.cfg.mode {
+                Mode::ExternalBuilder => {
+                    let fp = state.cfg.snapshot_fingerprint();
+                    let snap_dir = &state.cfg.external_builder.snapshot_dir;
+                    if external_builder::snapshot_is_valid(snap_dir, &fp).is_none() {
+                        if let Some(_snap_busy) =
+                            SnapshotBusyGuard::try_acquire(&state.snapshot_in_progress)
+                        {
+                            state.set_provision(
+                                "warming_snapshot",
+                                "capturing initial Cloud Hypervisor warm snapshot",
+                            );
+                            let st_for_swap = Arc::clone(&state);
+                            match external_builder::capture_external_snapshot_with_swap_hook(
+                                &state.cfg,
+                                None,
+                                None,
+                                false,
+                                move || {
+                                    {
+                                        let mut ext = st_for_swap.ext.lock().unwrap();
+                                        ext.snapshotting = true;
+                                    }
+                                    ExtSwapGuard { state: st_for_swap }
+                                },
+                            ) {
+                                Ok(info) => {
+                                    eprintln!(
+                                        "orchard(daemon): auto-warmed snapshot in {}ms",
+                                        info.get_u64("capture_ms").unwrap_or(0)
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "orchard(daemon): warning: initial warm snapshot capture failed ({e}); builds will use cold boot"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Mode::SshNg if state.cfg.lifecycle.mode == LifecycleMode::Ephemeral => {
+                    if !state.ssh_snapshot_ready() {
+                        if let Some(_snap_busy) =
+                            SnapshotBusyGuard::try_acquire(&state.snapshot_in_progress)
+                        {
+                            state.set_provision(
+                                "warming_snapshot",
+                                "capturing initial Cloud Hypervisor warm snapshot",
+                            );
+                            match state.send_ssh_capture_snapshot() {
+                                Ok(_) => {
+                                    eprintln!("orchard(daemon): auto-warmed ssh-ng snapshot");
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "orchard(daemon): warning: initial warm snapshot capture failed ({e}); wakes will use cold boot"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        state.mark_provision_ready();
+        eprintln!(
+            "orchard(daemon): initialization complete ({})",
+            state.cfg.mode.as_str()
+        );
+    });
+}
+
 pub fn run_daemon(cfg: Config) -> i32 {
     sys::install_signal_handlers();
 
@@ -1549,30 +1800,6 @@ pub fn run_daemon(cfg: Config) -> i32 {
     }
     if let Err(e) = fetch::ensure_ssh_keypair(&cfg) {
         eprintln!("orchard(daemon): warning: {e}");
-    }
-
-    // Pre-build combined initrd & readable snapshot lock file as daemon owner so
-    // root `nix-daemon` external-build invocations never write inside state_dir.
-    if cfg.mode == Mode::ExternalBuilder {
-        let lock_path = external_builder::snapshot_lock_path(&cfg.external_builder.snapshot_dir);
-        if let Err(e) = sys::ensure_readable_lock_file(&lock_path) {
-            eprintln!(
-                "orchard(daemon): warning: failed to initialize {}: {e}",
-                lock_path.display()
-            );
-        }
-    }
-    if cfg.resolved_disk_path().is_file()
-        && cfg.resolved_kc_path().is_file()
-        && cfg.tools.guest_base_initrd.is_file()
-    {
-        if let Err(e) = ch::prepare_combined_initrd(
-            &cfg.tools.guest_base_initrd,
-            &cfg.resolved_kc_path(),
-            &cfg.initrd_cache_dir(),
-        ) {
-            eprintln!("orchard(daemon): warning: failed to pre-build combined initrd: {e}");
-        }
     }
 
     let listener = match rpc::bind_control_socket(&cfg.control_socket) {
@@ -1606,12 +1833,13 @@ pub fn run_daemon(cfg: Config) -> i32 {
         }
     } else {
         eprintln!(
-            "orchard(daemon): external-builder coordinator ready (max_concurrent_vms={}, control={})",
+            "orchard(daemon): external-builder coordinator listening (max_concurrent_vms={}, control={})",
             state.cfg.external_builder.max_concurrent_vms,
             control_sock_path.display()
         );
     }
 
+    spawn_bootstrap_thread(Arc::clone(&state));
     spawn_watchdog_thread();
     let _ = sys::sd_notify(&format!("READY=1\nSTATUS=nix-orchard daemon ready ({mode_str})"));
 
@@ -1635,6 +1863,7 @@ pub fn run_daemon(cfg: Config) -> i32 {
     }
 
     let _ = sys::sd_notify("STOPPING=1\nSTATUS=shutting down nix-orchard daemon");
+    state.prov_cv.notify_all();
     state.ext_cv.notify_all();
     state.ssh_cv.notify_all();
     if state.cfg.mode == Mode::SshNg {
