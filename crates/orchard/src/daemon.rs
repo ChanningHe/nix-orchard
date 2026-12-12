@@ -57,6 +57,8 @@ struct BuildRecord {
     image_miss_bytes: u64,
     /// `created_epoch` of the snapshot the build restored; 0 on a cold boot.
     snapshot_epoch: u64,
+    /// Cold boots made again after the guest stopped before its agent answered.
+    boot_retries: u64,
     /// `ExternalCoordinator::released` once this build was released.
     seq: u64,
 }
@@ -1051,6 +1053,7 @@ impl DaemonState {
                             ("panicked", JsonValue::from(r.panicked)),
                             ("put_bytes", JsonValue::from(r.put_bytes)),
                             ("image_miss_bytes", JsonValue::from(r.image_miss_bytes)),
+                            ("boot_retries", JsonValue::from(r.boot_retries)),
                         ])
                     })
                     .collect();
@@ -1381,6 +1384,7 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
             let put_bytes = req.get_u64("put_bytes").unwrap_or(0);
             let image_miss_bytes = req.get_u64("image_miss_bytes").unwrap_or(0);
             let snapshot_epoch = req.get_u64("snapshot_epoch").unwrap_or(0);
+            let boot_retries = req.get_u64("boot_retries").unwrap_or(0);
 
             let mut ext = state.ext.lock().unwrap();
             ext.active.remove(&job_id);
@@ -1401,6 +1405,7 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
                 put_bytes,
                 image_miss_bytes,
                 snapshot_epoch,
+                boot_retries,
                 seq,
             });
             let active_now = ext.active.len();

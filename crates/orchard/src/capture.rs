@@ -16,9 +16,10 @@
 use crate::ch;
 use crate::config::Config;
 use crate::external_builder::{
-    create_secure_temp_dir, create_sparse_disk, make_snapshot_group_readable, read_guest_frame,
-    snapshot_lock_path, snapshot_meta_json, wait_for_guest_ping, write_framed_cmd, CTRL_PORT,
-    FRAME_DONE, FRAME_ERR, FRAME_LOG, FRAME_OK, FRAME_STAGE, MIB,
+    boot_retrying, create_secure_temp_dir, create_sparse_disk, make_snapshot_group_readable,
+    read_guest_frame, snapshot_lock_path, snapshot_meta_json, wait_for_guest_ping,
+    write_framed_cmd, BootError, CTRL_PORT, FRAME_DONE, FRAME_ERR, FRAME_LOG, FRAME_OK,
+    FRAME_STAGE, MAX_BOOT_RETRIES, MIB,
 };
 use crate::json::{self, JsonValue};
 use crate::prewarm::{self, PrewarmMeta, STORE_DIR};
@@ -285,13 +286,39 @@ struct VmFiles<'a> {
     stream: &'a Path,
 }
 
+/// Boot a capture VM, once more if the guest stopped before its control
+/// agent answered. The guest had received no command then, so the disks are
+/// as before the first boot (the fill VM's s2 not yet written); a disk booted
+/// and killed is what the second VM already boots from after the fill.
+/// Returns the VM and the retries made.
 fn boot_capture_vm(
     cfg: &Config,
     files: &VmFiles,
     tag: &str,
     console_log: &Path,
     debug: bool,
-) -> Result<CaptureVm, String> {
+) -> Result<(CaptureVm, u32), String> {
+    let (vm, retries) = boot_retrying(
+        MAX_BOOT_RETRIES,
+        || boot_capture_vm_once(cfg, files, tag, console_log, debug),
+        |why| {
+            eprintln!(
+                "orchard(snap): WARN: {tag} guest stopped before its control agent answered ({why}); booting it once more"
+            );
+            vmm::dump_console_tail(console_log, 80);
+            Ok(())
+        },
+    );
+    Ok((vm?, retries))
+}
+
+fn boot_capture_vm_once(
+    cfg: &Config,
+    files: &VmFiles,
+    tag: &str,
+    console_log: &Path,
+    debug: bool,
+) -> Result<CaptureVm, BootError> {
     let passt_sock = files.work_dir.join(format!("p-{tag}.sock"));
     let api_sock = files.work_dir.join(format!("a-{tag}.sock"));
     let passt = vmm::start_passt_external(&cfg.tools.passt, &passt_sock, CTRL_PORT, debug)?;
@@ -331,9 +358,9 @@ fn fill_store_image(
     files: &VmFiles,
     nonce: &Nonce,
     debug: bool,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let console_log = files.work_dir.join("console-fill.log");
-    let res = boot_capture_vm(cfg, files, "fill", &console_log, debug).and_then(|_vm| {
+    let res = boot_capture_vm(cfg, files, "fill", &console_log, debug).and_then(|(_vm, n)| {
         let cmd = format!("FFILL {}", stream::nonce_hex(nonce));
         let (rc, log) = run_framed_command(CTRL_PORT, &cmd, FILL_TIMEOUT)?;
         if debug || rc != 0 {
@@ -342,7 +369,7 @@ fn fill_store_image(
         if rc != 0 {
             return Err(format!("filling the store image failed (rc={rc})"));
         }
-        Ok(())
+        Ok(n)
     });
     if res.is_err() {
         vmm::dump_console_tail(&console_log, 80);
@@ -377,10 +404,11 @@ fn capture_vm_in(
     };
 
     let mut fill_ms = 0;
+    let mut boot_retries = 0;
     if let Some(nonce) = fill_nonce {
         eprintln!("orchard(snap): booting macOS VM to fill the store image...");
         let t = Instant::now();
-        fill_store_image(cfg, &files, &nonce, debug)?;
+        boot_retries += fill_store_image(cfg, &files, &nonce, debug)?;
         fill_ms = t.elapsed().as_millis() as u64;
         eprintln!(
             "orchard(snap): store image filled: {} paths, {} MiB in {:.2}s",
@@ -395,7 +423,8 @@ fn capture_vm_in(
 
     eprintln!("orchard(snap): booting macOS VM to capture external-builder warm snapshot...");
     let t_boot = Instant::now();
-    let mut vm = boot_capture_vm(cfg, &files, "snap", console_log, debug)?;
+    let (mut vm, snap_retries) = boot_capture_vm(cfg, &files, "snap", console_log, debug)?;
+    boot_retries += snap_retries;
     let ready_ms = t_boot.elapsed().as_millis() as u64;
     eprintln!(
         "orchard(snap): guest orchard-ext-ctl ready in {:.2}s",
@@ -438,6 +467,7 @@ fn capture_vm_in(
     Ok(JsonValue::object([
         ("fingerprint", JsonValue::from(fp)),
         ("ready_ms", JsonValue::from(ready_ms)),
+        ("boot_retries", JsonValue::from(boot_retries)),
         (
             "capture_ms",
             JsonValue::from(t0.elapsed().as_millis() as u64),

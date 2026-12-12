@@ -433,6 +433,8 @@ struct SlotGuard {
     job_id: String,
     daemon_managed: bool,
     released: bool,
+    /// Cold boots made again after the guest stopped before its agent answered.
+    boot_retries: u32,
     _local_lock: Option<FileLock>,
 }
 
@@ -466,6 +468,7 @@ impl SlotGuard {
                 job_id: job_id.to_string(),
                 daemon_managed: true,
                 released: false,
+                boot_retries: 0,
                 _local_lock: None,
             }),
             Err(e) if e.is_unavailable() => {
@@ -487,6 +490,7 @@ impl SlotGuard {
                                     job_id: job_id.to_string(),
                                     daemon_managed: false,
                                     released: false,
+                                    boot_retries: 0,
                                     _local_lock: Some(lock),
                                 });
                             }
@@ -528,6 +532,7 @@ impl SlotGuard {
                 ("put_bytes", JsonValue::from(put.size.payload)),
                 ("image_miss_bytes", JsonValue::from(put.size.store)),
                 ("snapshot_epoch", JsonValue::from(put.snapshot_epoch)),
+                ("boot_retries", JsonValue::from(self.boot_retries)),
             ]);
             let _ = rpc::rpc_call(&self.control_socket, &req, Duration::from_secs(5));
         }
@@ -621,30 +626,86 @@ fn try_framed_ping(ctrl_port: u16, timeout: Duration) -> bool {
         )
 }
 
+/// Why a VM did not get as far as a running guest control agent.
+#[derive(Debug)]
+pub(crate) enum BootError {
+    /// Cloud Hypervisor exited before the agent first answered: the guest
+    /// stopped while booting, before it could receive any command.
+    ExitedEarly(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for BootError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExitedEarly(e) | Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for BootError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<BootError> for String {
+    fn from(e: BootError) -> Self {
+        e.to_string()
+    }
+}
+
+/// Boots made again after a guest exited before its control agent answered.
+pub(crate) const MAX_BOOT_RETRIES: u32 = 1;
+
+/// Run `boot`, and run it again, at most `max_retries` times, while it fails
+/// with `ExitedEarly`, calling `reset` with the failure before each retry.
+/// Returns the last outcome and the retries made.
+pub(crate) fn boot_retrying<T>(
+    max_retries: u32,
+    mut boot: impl FnMut() -> Result<T, BootError>,
+    mut reset: impl FnMut(&str) -> Result<(), String>,
+) -> (Result<T, BootError>, u32) {
+    let mut retries = 0;
+    loop {
+        match boot() {
+            Err(BootError::ExitedEarly(why)) if retries < max_retries => {
+                retries += 1;
+                if let Err(e) = reset(&why) {
+                    return (Err(BootError::Failed(e)), retries);
+                }
+            }
+            res => return (res, retries),
+        }
+    }
+}
+
 pub(crate) fn wait_for_guest_ping(
     ctrl_port: u16,
     ch_proc: &mut ManagedChild,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<(), BootError> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if sys::shutdown_requested() {
-            return Err("interrupted while waiting for guest control agent".into());
+            return Err(BootError::Failed(
+                "interrupted while waiting for guest control agent".into(),
+            ));
         }
         if let Ok(Some(st)) = ch_proc.try_wait() {
-            return Err(format!(
+            return Err(BootError::ExitedEarly(format!(
                 "cloud-hypervisor exited before guest control agent responded ({st})"
-            ));
+            )));
         }
         if try_framed_ping(ctrl_port, Duration::from_secs(1)) {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err(format!(
+    Err(BootError::Failed(format!(
         "timed out after {}s waiting for guest orchard-ext-ctl FPING",
         timeout.as_secs()
-    ))
+    )))
 }
 
 /// Floor for waiting on the FRUN acknowledgement once the agent answered FPING.
@@ -663,7 +724,7 @@ fn trigger_guest_run(
     ch_proc: &mut ManagedChild,
     nonce: &Nonce,
     timeout: Duration,
-) -> Result<TcpStream, String> {
+) -> Result<TcpStream, BootError> {
     let deadline = Instant::now() + timeout;
     wait_for_guest_ping(ctrl_port, ch_proc, timeout)?;
     let remaining = deadline
@@ -684,7 +745,7 @@ fn trigger_guest_run(
         .map_err(|e| format!("write FRUN failed: {e}"))?;
     match read_guest_frame(&mut s, Instant::now() + remaining) {
         Ok(Some((FRAME_OK, _))) => Ok(s),
-        other => Err(format!("guest did not acknowledge FRUN: {other:?}")),
+        other => Err(format!("guest did not acknowledge FRUN: {other:?}").into()),
     }
 }
 
@@ -975,7 +1036,8 @@ pub fn run_external_build(
     };
     let put_ms = t_put.elapsed().as_millis() as u64;
 
-    let passt = match vmm::start_passt_external(&cfg.tools.passt, &passt_sock, CTRL_PORT, debug) {
+    let mut passt = match vmm::start_passt_external(&cfg.tools.passt, &passt_sock, CTRL_PORT, debug)
+    {
         Ok(p) => p,
         Err(e) => {
             eprintln!("orchard(ext): {e}");
@@ -993,30 +1055,46 @@ pub fn run_external_build(
     }
 
     let t_prep_ms = t_start.elapsed().as_millis() as u64;
-    let mut ch_proc = match start_build_vm(cfg, &files, &passt_sock, &api_sock, use_snapshot, debug)
-    {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("orchard(ext): {e}");
-            return 1;
-        }
-    };
-    if let Err(e) = vmm::wait_for_ch_running(&api_sock, &mut ch_proc, Duration::from_secs(15)) {
-        eprintln!("orchard(ext): {e}");
-        return 1;
-    }
-    let t_vm_running_ms = t_start.elapsed().as_millis() as u64;
-
     let run_timeout = if use_snapshot {
         Duration::from_secs(15)
     } else {
         Duration::from_secs(cfg.lifecycle.boot_timeout_sec)
     };
-    let session = match trigger_guest_run(CTRL_PORT, &mut ch_proc, &nonce, run_timeout) {
-        Ok(s) => s,
+    // A restored guest is past its boot; only a cold boot is tried again.
+    // Each boot re-clones the base disk and Cloud Hypervisor truncates the
+    // console; the stream disk is untouched until FRUN.
+    let max_retries = if use_snapshot { 0 } else { MAX_BOOT_RETRIES };
+    let mut t_vm_running_ms = None;
+    let (booted, boot_retries) = boot_retrying(
+        max_retries,
+        || {
+            t_vm_running_ms = None;
+            let mut ch_proc =
+                start_build_vm(cfg, &files, &passt_sock, &api_sock, use_snapshot, debug)?;
+            vmm::wait_for_ch_running(&api_sock, &mut ch_proc, Duration::from_secs(15))?;
+            let running_ms = t_start.elapsed().as_millis() as u64;
+            t_vm_running_ms = Some(running_ms);
+            let session = trigger_guest_run(CTRL_PORT, &mut ch_proc, &nonce, run_timeout)?;
+            Ok((ch_proc, session, running_ms))
+        },
+        |why| {
+            eprintln!(
+                "orchard(ext): WARN: guest stopped before its control agent answered ({why}); booting it once more"
+            );
+            vmm::dump_console_tail(&files.console_log, 60);
+            passt.terminate_graceful(Duration::from_secs(2));
+            passt = vmm::start_passt_external(&cfg.tools.passt, &passt_sock, CTRL_PORT, debug)?;
+            Ok(())
+        },
+    );
+    slot_guard.boot_retries = boot_retries;
+    let (mut ch_proc, session, t_vm_running_ms) = match booted {
+        Ok(b) => b,
         Err(e) => {
             eprintln!("orchard(ext): {e}");
-            drop(ch_proc);
+            let Some(t_vm_running_ms) = t_vm_running_ms else {
+                return 1;
+            };
             let panicked = vmm::scan_console_panic(&files.console_log).is_some();
             vmm::dump_console_tail(&files.console_log, 60);
             slot_guard.report_and_release(
@@ -1105,6 +1183,7 @@ pub fn run_external_build(
             ("total_ms", JsonValue::from(total_ms)),
             ("rc", JsonValue::from(done_rc.unwrap_or(-1))),
             ("panicked", JsonValue::from(panicked)),
+            ("boot_retries", JsonValue::from(boot_retries)),
         ]);
         let _ = fs::write(tf, timing.to_string_pretty() + "\n");
     }
@@ -1250,6 +1329,57 @@ mod tests {
             assert_eq!(got, want, "{name}: {got:o}");
         }
         storage::make_writable_and_remove_all(&dir);
+    }
+
+    #[test]
+    fn only_a_guest_that_exited_before_answering_is_booted_again() {
+        let exited = || Err(BootError::ExitedEarly("exit status: 0".into()));
+        let timed_out = || Err(BootError::Failed("timed out".into()));
+        // (boot outcomes in order, retries allowed, boots made, retries, success)
+        let cold = MAX_BOOT_RETRIES;
+        let cases = [
+            (vec![exited(), Ok(())], cold, 2, 1, true),
+            (vec![exited(), exited(), Ok(())], cold, 2, 1, false),
+            (vec![timed_out(), Ok(())], cold, 1, 0, false),
+            (vec![exited(), Ok(())], 0, 1, 0, false),
+        ];
+        for (outcomes, max, want_boots, want_retries, want_ok) in cases {
+            let mut outcomes = outcomes.into_iter();
+            let (mut boots, mut resets) = (0, 0);
+            let (res, retries) = boot_retrying(
+                max,
+                || {
+                    boots += 1;
+                    outcomes.next().unwrap()
+                },
+                |_| {
+                    resets += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                (boots, retries, resets, res.is_ok()),
+                (want_boots, want_retries, want_retries, want_ok),
+                "max={max}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_exited_vm_counts_as_stopping_before_the_agent_answered() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut gone = ManagedChild::spawn(Command::new("true"), "fake-ch").unwrap();
+        let res = wait_for_guest_ping(port, &mut gone, Duration::from_secs(10));
+        assert!(matches!(res, Err(BootError::ExitedEarly(_))), "{res:?}");
+
+        let mut sleeper = Command::new("sleep");
+        sleeper.arg("30");
+        let mut alive = ManagedChild::spawn(sleeper, "fake-ch").unwrap();
+        let res = wait_for_guest_ping(port, &mut alive, Duration::from_millis(300));
+        assert!(matches!(res, Err(BootError::Failed(_))), "{res:?}");
     }
 
     #[test]
