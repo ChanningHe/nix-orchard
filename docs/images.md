@@ -8,7 +8,7 @@ When `services.nix-orchard.diskImage` is left unset (`null`) in `external-builde
 
 1. `orchard daemon` fetches the open-source `apple-kc-kit.tar.gz` (verified by SHA-256), extracting `kc-free.bin` and its sibling `kit.json`.
 2. Using the version-matched Apple IPSW URL from `kit.json` (or your `provisioning.ipswUrl` / `provisioning.ipswPath` override), `ipsw` downloads **only** the ~356 MiB `RestoreRamDisk` via HTTP range requests and caches it under `stateDir/cache/`.
-3. `orchard` unwraps the ASN.1 `IM4P` header and boots a ~9 s unprivileged Cloud Hypervisor helper VM (zero QEMU, zero host root, zero host FUSE) that mounts the APFS ramdisk, formats a Journaled HFS+ GPT volume, automatically rewrites `arm64e` Mach-O binaries if the host CPU lacks hardware PAC (`paca`), and installs the Darwin guest tools (`orchard-ifconfig`, `orchard-mount-nfs`, `orchard-ext-ctl`).
+3. `orchard` unwraps the ASN.1 `IM4P` header and boots a ~9 s unprivileged Cloud Hypervisor helper VM (zero QEMU, zero host root, zero host FUSE) that mounts the APFS ramdisk, formats a Journaled HFS+ GPT volume, automatically rewrites `arm64e` Mach-O binaries if the host CPU lacks hardware PAC (`paca`), and installs the Darwin guest tools (`orchard-ifconfig`, `orchard-ext-ctl`, `dyld-prewarm`, `orchard-store`).
 4. `orchard` auto-detects the GPT partition 1 UUID and automatically captures a warm Cloud Hypervisor snapshot in the background.
 
 If `nix-orchard` updates its guest tools on a future `nixos-rebuild switch`, the thin HFS+ image is rebuilt automatically from the locally cached `RestoreRamDisk` (~9 s, zero re-download) and the warm snapshot is refreshed automatically.

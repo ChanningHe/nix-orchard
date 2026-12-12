@@ -10,7 +10,6 @@ let
 
   orchardPkg = import ../crates/orchard { inherit pkgs; };
   guestTools = import ../guest-tools { inherit pkgs; };
-  unfs3Pkg = import ../unfs3 { inherit pkgs; };
   guestBaseInitrd = import ../image/mk-guest-initrd.nix {
     inherit pkgs guestKernel kmods;
   };
@@ -175,9 +174,6 @@ let
       passt =
         if cfg.backend == "cloud-hypervisor" then "${pkgs.passt}/bin/passt"
         else "passt";
-      unfsd =
-        if cfg.mode == "external-builder" then "${unfs3Pkg}/bin/unfsd"
-        else "unfsd";
       qemu =
         if cfg.backend == "qemu" then "${pkgs.qemu_kvm}/bin/qemu-system-aarch64"
         else "qemu-system-aarch64";
@@ -211,9 +207,10 @@ in
       description = ''
         Builder integration mode:
         - 'external-builder' (default): Nix 2.32+ `external-builders` per-derivation ephemeral VM
-          sharing the host `/nix/store` directly via NFSv3 over `passt` + `unfs3` (0 B `/nix/store`
-          inside the macOS image, zero SSH/nix-daemon inside macOS, ~0.88 s Cloud Hypervisor
-          warm-snapshot restore, and full zero-config auto-provisioning when `diskImage = null`).
+          that receives its inputs and returns its outputs as NARs on a per-build stream disk (inputs
+          missing from the snapshot's store image only, zero SSH/nix-daemon inside macOS, ~0.88 s
+          Cloud Hypervisor warm-snapshot restore, and full zero-config auto-provisioning when
+          `diskImage = null`).
         - 'ssh-ng': classic Nix remote builder over SSH (`ssh-ng://orchard`) supporting both
           persistent and ephemeral warm-snapshot lifecycles with local virtio-blk disk speed
           and zero Nix experimental-feature requirements.

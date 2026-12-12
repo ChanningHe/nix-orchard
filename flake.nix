@@ -59,8 +59,6 @@
 
       guestTools = import ./guest-tools { inherit pkgs; };
 
-      unfs3Pkg = import ./unfs3 { inherit pkgs; };
-
       provisionInitrd = import ./image/mk-provision-initrd.nix {
         inherit pkgs guestKernel guestTools;
         rewriteMachoTree = xnulinux-nopac.packages.${system}.rewrite-macho-tree;
@@ -130,15 +128,6 @@
       };
 
       checks.${system} = {
-        unfs3-owner-write = import ./unfs3/owner-write-check.nix {
-          inherit pkgs;
-          unfs3 = unfs3Pkg;
-        };
-        unfs3-hardening = import ./unfs3/hardening-check.nix {
-          inherit pkgs;
-          unfs3 = unfs3Pkg;
-        };
-
         # Verify minimal 2-line zero-config external-builder auto-provisioning
         module-eval-zero-config = evalCheck "zero-config" {
           enable = true;
@@ -276,7 +265,7 @@
           nativeBuildInputs = [ guestTools pkgs.gcc pkgs.python3 pkgs.coreutils pkgs.nix ];
         } ''
           set -euo pipefail
-          for bin in orchard-ifconfig orchard-mount-nfs orchard-ext-ctl dyld-prewarm orchard-store; do
+          for bin in orchard-ifconfig orchard-ext-ctl dyld-prewarm orchard-store; do
             test -x "${guestTools}/bin/$bin"
             MAGIC=$(od -An -tx1 -N4 "${guestTools}/bin/$bin" | tr -d ' \n')
             test "$MAGIC" = "cffaedfe"
@@ -494,7 +483,7 @@
           for entry in init bin/busybox bin/apfs-fuse bin/mkfs.hfsplus bin/rewrite-macho-tree \
                        bin/rewrite-dyld-cache \
                        lib/modules/fuse.ko lib/modules/hfsplus.ko \
-                       overlay/sbin/orchard-ifconfig overlay/sbin/orchard-mount-nfs overlay/sbin/orchard-ext-ctl \
+                       overlay/sbin/orchard-ifconfig overlay/sbin/orchard-ext-ctl \
                        overlay/sbin/dyld-prewarm overlay/sbin/orchard-store dyld/DarwinVariant.plist \
                        overlay/private/etc/orchard-ext-init.sh \
                        overlay/System/Library/LaunchDaemons/com.nix-orchard.external.plist; do
@@ -579,7 +568,6 @@
           xnulinux-nopac.packages.${system}.rewrite-macho-tree
           cloud-hypervisor
           passt
-          unfs3Pkg
           qemu_kvm
           openssh
           gptfdisk

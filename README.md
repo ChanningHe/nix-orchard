@@ -5,7 +5,7 @@ Run a headless `aarch64-darwin` (macOS) Nix builder on ARM64 Linux hosts with KV
 - **Two-line NixOS setup** — defaults to Nix 2.32+ `external-builder` mode with automatic KernelCollection fetching, automatic thin macOS image provisioning directly from Apple's official CDN, automatic GPT UUID detection, and automatic background warm-snapshot capture.
 - **Single zero-dependency Rust binary (`orchard`)** — pure `std`, zero Python/shell runtime wrappers, non-root `nix-orchard` systemd daemon (`Type=notify`, optional `WatchdogSec`).
 - **Lightweight VMM** — Cloud Hypervisor + `passt` (`vhost-user`), zero QEMU dependency at runtime, with automatic `FICLONE` reflink or QCOW2 v3 copy-on-write overlays.
-- **Sub-second wake & zero idle RAM** — warm Cloud Hypervisor snapshots restore a ready macOS builder in ~0.9 s and share the host `/nix/store` directly over NFSv3.
+- **Sub-second wake & zero idle RAM** — warm Cloud Hypervisor snapshots restore a ready macOS builder in ~0.9 s; inputs and outputs travel as NARs on a per-build stream disk.
 
 ## Requirements
 

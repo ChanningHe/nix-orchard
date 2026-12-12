@@ -177,7 +177,7 @@ let
 
     cp -a /overlay/. /dst/ || fail "cp overlay failed"
     chown -R 0:0 /dst || fail "chown rootfs failed"
-    chmod 0755 /dst/sbin/orchard-ifconfig /dst/sbin/orchard-mount-nfs /dst/sbin/orchard-ext-ctl \
+    chmod 0755 /dst/sbin/orchard-ifconfig /dst/sbin/orchard-ext-ctl \
                /dst/sbin/dyld-prewarm /dst/sbin/orchard-store \
                /dst/private/etc/orchard-ext-init.sh || fail "chmod guest tools failed"
     chmod 0644 /dst/System/Library/LaunchDaemons/*.plist 2>/dev/null || true
@@ -290,7 +290,6 @@ pkgs.runCommand "orchard-provision-initrd.cpio.gz" {
 
   # Bake external-builder Darwin guest tools & LaunchDaemon into /overlay/
   cp "${guestTools}/bin/orchard-ifconfig" "$ROOT/overlay/sbin/orchard-ifconfig"
-  cp "${guestTools}/bin/orchard-mount-nfs" "$ROOT/overlay/sbin/orchard-mount-nfs"
   cp "${guestTools}/bin/orchard-ext-ctl" "$ROOT/overlay/sbin/orchard-ext-ctl"
   cp "${guestTools}/bin/dyld-prewarm" "$ROOT/overlay/sbin/dyld-prewarm"
   cp "${guestTools}/bin/orchard-store" "$ROOT/overlay/sbin/orchard-store"
@@ -307,7 +306,6 @@ PLIST_EOF
      "$ROOT/overlay/System/Library/LaunchDaemons/com.nix-orchard.external.plist"
 
   chmod 0755 "$ROOT/overlay/sbin/orchard-ifconfig" \
-             "$ROOT/overlay/sbin/orchard-mount-nfs" \
              "$ROOT/overlay/sbin/orchard-ext-ctl" \
              "$ROOT/overlay/sbin/dyld-prewarm" \
              "$ROOT/overlay/sbin/orchard-store" \
