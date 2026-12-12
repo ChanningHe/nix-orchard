@@ -13,7 +13,7 @@ use crate::rpc;
 use crate::storage;
 use crate::store_image::{self, ImagePlan};
 use crate::store_install;
-use crate::stream::{self, Nonce, PutPlan};
+use crate::stream::{self, Nonce, PutPlan, PutSize};
 use crate::sys::{self, FileLock};
 use crate::vmm::{self, ChColdParams, ManagedChild};
 use std::collections::{BTreeMap, BTreeSet};
@@ -180,14 +180,14 @@ impl BuildRequest {
 
 /// Create the stream disk `stream_path` and write this build's PUT to it
 /// (`orchard stream-put`): the inputs outside `image`, the names the guest's
-/// store image already holds. Returns the payload length.
+/// store image already holds.
 pub fn put_build(
     cfg: &Config,
     req: &BuildRequest,
     stream_path: &Path,
     nonce: &Nonce,
     image: &BTreeSet<String>,
-) -> Result<u64, String> {
+) -> Result<PutSize, String> {
     let outputs = req.output_names()?;
     let inputs = req.input_sources(image)?;
     let run_sh = generate_run_script(req, cfg.resources.cpus);
@@ -420,6 +420,14 @@ fn ensure_standalone_slots_dir() -> io::Result<PathBuf> {
 
 // --- Concurrency Slot Guard (daemon RPC with local flock fallback) ---
 
+/// A build's PUT as the daemon's auto-refresh sees it; zero before the PUT.
+#[derive(Debug, Clone, Copy, Default)]
+struct PutReport {
+    size: PutSize,
+    /// `created_epoch` of the snapshot the build restored; 0 on a cold boot.
+    snapshot_epoch: u64,
+}
+
 struct SlotGuard {
     control_socket: PathBuf,
     job_id: String,
@@ -502,6 +510,7 @@ impl SlotGuard {
         total_ms: u64,
         mode: &str,
         panicked: bool,
+        put: &PutReport,
     ) {
         if self.released {
             return;
@@ -516,6 +525,9 @@ impl SlotGuard {
                 ("total_ms", JsonValue::from(total_ms)),
                 ("mode", JsonValue::from(mode)),
                 ("panicked", JsonValue::from(panicked)),
+                ("put_bytes", JsonValue::from(put.size.payload)),
+                ("image_miss_bytes", JsonValue::from(put.size.store)),
+                ("snapshot_epoch", JsonValue::from(put.snapshot_epoch)),
             ]);
             let _ = rpc::rpc_call(&self.control_socket, &req, Duration::from_secs(5));
         }
@@ -526,7 +538,7 @@ impl SlotGuard {
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         if !self.released {
-            self.report_and_release(-1, 0, 0, "aborted", false);
+            self.report_and_release(-1, 0, 0, "aborted", false, &PutReport::default());
         }
     }
 }
@@ -904,6 +916,7 @@ pub fn run_external_build(
         None
     };
     let use_snapshot = snap_meta.is_some();
+    let snapshot_epoch = snap_meta.as_ref().map_or(0, |m| m.created_epoch);
     // A cold boot starts from the base disk, whose store image is empty.
     let image = snap_meta.map(|m| m.store_image).unwrap_or_default();
     if cfg.lifecycle.snapshot_enable && !use_snapshot && debug {
@@ -926,8 +939,11 @@ pub fn run_external_build(
         }
     };
     let t_put = Instant::now();
-    let put_bytes = match put_build(cfg, &req, &files.stream_disk, &nonce, &image) {
-        Ok(n) => n,
+    let put = match put_build(cfg, &req, &files.stream_disk, &nonce, &image) {
+        Ok(size) => PutReport {
+            size,
+            snapshot_epoch,
+        },
         Err(e) => {
             eprintln!("orchard(ext): {e}");
             return 1;
@@ -987,6 +1003,7 @@ pub fn run_external_build(
                 t_start.elapsed().as_millis() as u64,
                 mode_label,
                 panicked,
+                &put,
             );
             return 1;
         }
@@ -1005,7 +1022,7 @@ pub fn run_external_build(
 
     if sys::shutdown_requested() {
         let total_ms = t_start.elapsed().as_millis() as u64;
-        slot_guard.report_and_release(143, t_run_ok_ms, total_ms, mode_label, panicked);
+        slot_guard.report_and_release(143, t_run_ok_ms, total_ms, mode_label, panicked, &put);
         return 143;
     }
 
@@ -1056,7 +1073,8 @@ pub fn run_external_build(
         let timing = JsonValue::object([
             ("mode", JsonValue::from(mode_label)),
             ("prep_ms", JsonValue::from(t_prep_ms)),
-            ("put_bytes", JsonValue::from(put_bytes)),
+            ("put_bytes", JsonValue::from(put.size.payload)),
+            ("image_miss_bytes", JsonValue::from(put.size.store)),
             ("put_ms", JsonValue::from(put_ms)),
             ("vm_running_ms", JsonValue::from(t_vm_running_ms)),
             ("run_ok_ms", JsonValue::from(t_run_ok_ms)),
@@ -1069,7 +1087,14 @@ pub fn run_external_build(
         let _ = fs::write(tf, timing.to_string_pretty() + "\n");
     }
 
-    slot_guard.report_and_release(exit_status, t_run_ok_ms, total_ms, mode_label, panicked);
+    slot_guard.report_and_release(
+        exit_status,
+        t_run_ok_ms,
+        total_ms,
+        mode_label,
+        panicked,
+        &put,
+    );
     exit_status
 }
 

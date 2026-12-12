@@ -57,6 +57,7 @@ Used when `mode = "external-builder"` and `diskImage = null`:
 | `externalBuilder.timeoutSeconds` | positive int | `3600` | Per-derivation build timeout |
 | `externalBuilder.restoreMode` | `"auto"` \| `"copy"` \| `"ondemand"` | `"auto"` | Cloud Hypervisor snapshot memory restore strategy |
 | `externalBuilder.streamDiskMiB` | positive int | `65536` | Size (MiB) of the sparse per-build stream disk; bounds the inputs sent to and the outputs returned from the guest |
+| `externalBuilder.autoRefresh` | bool | `true` | Re-capture the warm snapshot after 60 s idle once its store image is stale: at least two warm builds sent ≥ 256 MiB of inputs outside the image and the image would take new trusted hot roots; at most once per 30 min, failed attempts included. The JSON config keys `external_builder.auto_refresh_{miss_mib,min_interval_sec,idle_sec}` tune the three numbers |
 
 ## Lifecycle & Warm Snapshots (`lifecycle.*`)
 

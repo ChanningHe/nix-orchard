@@ -166,6 +166,7 @@ let
       restore_mode = cfg.externalBuilder.restoreMode;
       snapshot_dir = "${cfg.stateDir}/external-snapshot";
       stream_disk_mib = cfg.externalBuilder.streamDiskMiB;
+      auto_refresh = cfg.externalBuilder.autoRefresh;
     };
     tools = {
       cloud_hypervisor =
@@ -303,6 +304,12 @@ in
         type = lib.types.ints.positive;
         default = 65536;
         description = "Size (MiB) of the sparse per-build stream disk that carries the inputs into the guest and the outputs back; bounds both directions.";
+      };
+
+      autoRefresh = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Re-capture the warm snapshot while idle once its store image is stale: at least two warm builds sent 256 MiB or more of inputs outside the image, and the image would take new trusted hot roots. At most once per 30 minutes.";
       };
     };
 

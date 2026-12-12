@@ -375,6 +375,11 @@ pub struct ExternalBuilderConfig {
     pub snapshot_dir: PathBuf,
     /// Size of the per-build stream disk (the guest's `/dev/rmd0`).
     pub stream_disk_mib: u64,
+    /// Re-capture the warm snapshot when its store image is stale (`auto_refresh`).
+    pub auto_refresh: bool,
+    pub auto_refresh_miss_mib: u64,
+    pub auto_refresh_min_interval_sec: u64,
+    pub auto_refresh_idle_sec: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -608,6 +613,12 @@ impl Config {
                 None => state_dir.join("external-snapshot"),
             },
             stream_disk_mib: eb.get_u64("stream_disk_mib").unwrap_or(65536).max(2),
+            auto_refresh: eb.get_bool("auto_refresh").unwrap_or(true),
+            auto_refresh_miss_mib: eb.get_u64("auto_refresh_miss_mib").unwrap_or(256),
+            auto_refresh_min_interval_sec: eb
+                .get_u64("auto_refresh_min_interval_sec")
+                .unwrap_or(1800),
+            auto_refresh_idle_sec: eb.get_u64("auto_refresh_idle_sec").unwrap_or(60),
         };
 
         let t = root.get("tools").unwrap_or(&JsonValue::Null);

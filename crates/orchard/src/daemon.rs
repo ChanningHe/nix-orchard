@@ -2,6 +2,7 @@
 //! Unix control socket RPC server, `ssh-ng` (persistent & ephemeral TCP proxy)
 //! lifecycle manager, and `external-builder` concurrency & telemetry coordinator.
 
+use crate::auto_refresh::{self, Facts, Policy};
 use crate::capture;
 use crate::ch;
 use crate::config::{Backend, Config, LifecycleMode, Mode, NetMode, StorageMode};
@@ -12,6 +13,7 @@ use crate::prewarm;
 use crate::provision;
 use crate::rpc;
 use crate::storage;
+use crate::store_image;
 use crate::sys::{self, FileLock};
 use crate::vmm::{self, ChColdParams, ManagedChild};
 use std::collections::{BTreeMap, VecDeque};
@@ -27,6 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_RECENT_BUILDS: usize = 20;
+const AUTO_REFRESH_TICK: Duration = Duration::from_secs(5);
 
 fn now_epoch() -> u64 {
     SystemTime::now()
@@ -50,6 +53,12 @@ struct BuildRecord {
     total_ms: u64,
     mode: String,
     panicked: bool,
+    put_bytes: u64,
+    image_miss_bytes: u64,
+    /// `created_epoch` of the snapshot the build restored; 0 on a cold boot.
+    snapshot_epoch: u64,
+    /// `ExternalCoordinator::released` once this build was released.
+    seq: u64,
 }
 
 struct ExternalCoordinator {
@@ -57,6 +66,9 @@ struct ExternalCoordinator {
     snapshotting: bool,
     active: BTreeMap<String, ActiveSlot>,
     recent: VecDeque<BuildRecord>,
+    /// Epoch of the last slot taken or given back (the daemon's start before any).
+    last_activity: u64,
+    released: u64,
 }
 
 impl ExternalCoordinator {
@@ -66,6 +78,8 @@ impl ExternalCoordinator {
             snapshotting: false,
             active: BTreeMap::new(),
             recent: VecDeque::with_capacity(MAX_RECENT_BUILDS),
+            last_activity: now_epoch(),
+            released: 0,
         }
     }
 
@@ -1035,6 +1049,8 @@ impl DaemonState {
                             ("total_ms", JsonValue::from(r.total_ms)),
                             ("mode", JsonValue::from(r.mode.as_str())),
                             ("panicked", JsonValue::from(r.panicked)),
+                            ("put_bytes", JsonValue::from(r.put_bytes)),
+                            ("image_miss_bytes", JsonValue::from(r.image_miss_bytes)),
                         ])
                     })
                     .collect();
@@ -1292,20 +1308,7 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
             };
             let debug = req.get_bool("debug").unwrap_or(false);
             let res = match state.cfg.mode {
-                Mode::ExternalBuilder => {
-                    let st_for_swap = Arc::clone(&state);
-                    capture::capture_external_snapshot_with_swap_hook(
-                        &state.cfg,
-                        debug,
-                        move || {
-                            {
-                                let mut ext = st_for_swap.ext.lock().unwrap();
-                                ext.snapshotting = true;
-                            }
-                            ExtSwapGuard { state: st_for_swap }
-                        },
-                    )
-                }
+                Mode::ExternalBuilder => capture_external(&state, debug),
                 Mode::SshNg => state.send_ssh_capture_snapshot(),
             };
             match res {
@@ -1347,6 +1350,7 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
                             started_epoch: now_epoch(),
                         },
                     );
+                    ext.last_activity = now_epoch();
                     let data = JsonValue::object([
                         ("job_id", JsonValue::from(job_id.as_str())),
                         ("active", JsonValue::from(ext.active.len())),
@@ -1374,9 +1378,15 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
             let total_ms = req.get_u64("total_ms").unwrap_or(0);
             let mode = req.get_str("mode").unwrap_or("unknown").to_string();
             let panicked = req.get_bool("panicked").unwrap_or(false);
+            let put_bytes = req.get_u64("put_bytes").unwrap_or(0);
+            let image_miss_bytes = req.get_u64("image_miss_bytes").unwrap_or(0);
+            let snapshot_epoch = req.get_u64("snapshot_epoch").unwrap_or(0);
 
             let mut ext = state.ext.lock().unwrap();
             ext.active.remove(&job_id);
+            ext.last_activity = now_epoch();
+            ext.released += 1;
+            let seq = ext.released;
             if ext.recent.len() >= MAX_RECENT_BUILDS {
                 ext.recent.pop_front();
             }
@@ -1388,6 +1398,10 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
                 total_ms,
                 mode,
                 panicked,
+                put_bytes,
+                image_miss_bytes,
+                snapshot_epoch,
+                seq,
             });
             let active_now = ext.active.len();
             state.ext_cv.notify_all();
@@ -1700,6 +1714,104 @@ fn spawn_ssh_ephemeral_proxy(state: Arc<DaemonState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Capture the external-builder snapshot; the caller holds `SnapshotBusyGuard`.
+/// New build slots wait while the snapshot is swapped into place.
+fn capture_external(state: &Arc<DaemonState>, debug: bool) -> Result<JsonValue, String> {
+    let st = Arc::clone(state);
+    capture::capture_external_snapshot_with_swap_hook(&state.cfg, debug, move || {
+        st.ext.lock().unwrap().snapshotting = true;
+        ExtSwapGuard { state: st }
+    })
+}
+
+/// Re-capture the warm snapshot once its store image is stale and the daemon
+/// is idle (`auto_refresh::should_refresh`). A failed capture still restarts
+/// the minimum interval, so it is not retried at once.
+fn spawn_auto_refresh_thread(state: Arc<DaemonState>) {
+    thread::spawn(move || {
+        let cfg = &state.cfg;
+        let policy = Policy::from_config(&cfg.external_builder);
+        let snap_dir = &cfg.external_builder.snapshot_dir;
+        let mut last_attempt = 0;
+        // Misses the planner found nothing to add for are spent: they must not
+        // later combine with an unrelated new hot root.
+        let mut spent_seq = 0;
+        while !sys::shutdown_requested() {
+            thread::sleep(AUTO_REFRESH_TICK);
+            let Some(meta) =
+                external_builder::snapshot_is_valid(snap_dir, &cfg.snapshot_fingerprint())
+            else {
+                continue;
+            };
+            let (facts, released) = {
+                let mut ext = state.ext.lock().unwrap();
+                ext.reap_dead_slots();
+                let misses = ext
+                    .recent
+                    .iter()
+                    .filter(|r| {
+                        r.mode == "warm-snapshot"
+                            && r.snapshot_epoch == meta.created_epoch
+                            && r.seq > spent_seq
+                    })
+                    .map(|r| r.image_miss_bytes)
+                    .collect();
+                let facts = Facts {
+                    now: now_epoch(),
+                    provisioning_ready: state.is_ready(),
+                    capture_running: state.snapshot_in_progress.load(Ordering::SeqCst),
+                    active_builds: ext.active.len(),
+                    last_activity: ext.last_activity,
+                    last_capture: meta.created_epoch.max(last_attempt),
+                    misses,
+                };
+                (facts, ext.released)
+            };
+            let reason = auto_refresh::should_refresh(&facts, &policy, || {
+                let roots: Vec<String> = match store_image::plan_for_capture(cfg) {
+                    Ok(plan) => plan
+                        .roots
+                        .into_iter()
+                        .filter(|r| !meta.store_image.contains(r))
+                        .collect(),
+                    Err(e) => {
+                        eprintln!("orchard(daemon): WARN: auto-refresh: planning the store image failed: {e}");
+                        Vec::new()
+                    }
+                };
+                if roots.is_empty() {
+                    eprintln!(
+                        "orchard(daemon): auto-refresh: recent builds missed the store image, \
+                         but no trusted hot root that fits it is missing; not refreshing"
+                    );
+                    spent_seq = released;
+                }
+                roots
+            });
+            let Some(reason) = reason else {
+                continue;
+            };
+            let Some(_snap_busy) = SnapshotBusyGuard::try_acquire(&state.snapshot_in_progress)
+            else {
+                continue;
+            };
+            eprintln!("orchard(daemon): auto-refresh: re-capturing the warm snapshot: {reason}");
+            last_attempt = now_epoch();
+            match capture_external(&state, false) {
+                Ok(info) => eprintln!(
+                    "orchard(daemon): auto-refresh: snapshot replaced in {}ms",
+                    info.get_u64("total_ms").unwrap_or(0)
+                ),
+                Err(e) => eprintln!(
+                    "orchard(daemon): WARN: auto-refresh: capture failed ({e}); \
+                     next attempt after {}s at the earliest",
+                    policy.min_interval_sec
+                ),
+            }
+        }
+    });
+}
+
 /// Background bootstrap thread: fetches/provisions artifacts asynchronously
 /// after `READY=1` (so `nixos-rebuild switch` returns immediately) and captures
 /// an initial warm snapshot when `lifecycle.snapshot.autoWarm` is enabled.
@@ -1740,18 +1852,7 @@ fn spawn_bootstrap_thread(state: Arc<DaemonState>) {
                                 "warming_snapshot",
                                 "capturing initial Cloud Hypervisor warm snapshot",
                             );
-                            let st_for_swap = Arc::clone(&state);
-                            match capture::capture_external_snapshot_with_swap_hook(
-                                &state.cfg,
-                                false,
-                                move || {
-                                    {
-                                        let mut ext = st_for_swap.ext.lock().unwrap();
-                                        ext.snapshotting = true;
-                                    }
-                                    ExtSwapGuard { state: st_for_swap }
-                                },
-                            ) {
+                            match capture_external(&state, false) {
                                 Ok(info) => {
                                     eprintln!(
                                         "orchard(daemon): auto-warmed snapshot in {}ms",
@@ -1861,6 +1962,13 @@ pub fn run_daemon(cfg: Config) -> i32 {
     }
 
     spawn_bootstrap_thread(Arc::clone(&state));
+    if state.cfg.mode == Mode::ExternalBuilder
+        && state.cfg.backend == Backend::CloudHypervisor
+        && state.cfg.lifecycle.snapshot_enable
+        && state.cfg.external_builder.auto_refresh
+    {
+        spawn_auto_refresh_thread(Arc::clone(&state));
+    }
     spawn_watchdog_thread();
     let _ = sys::sd_notify(&format!("READY=1\nSTATUS=nix-orchard daemon ready ({mode_str})"));
 

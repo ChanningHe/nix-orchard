@@ -141,9 +141,16 @@ fn put_index_entry(ix: &mut Vec<u8>, kind: u64, name: &str, off: u64, len: u64) 
     ix.extend_from_slice(&len.to_le_bytes());
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PutSize {
+    pub payload: u64,
+    /// The NARs of the `inputs`: what the guest's store image lacked.
+    pub store: u64,
+}
+
 /// Create the stream disk `path` (`O_EXCL`, 0600, sparse, `size` bytes) and
-/// write the PUT: blobs, index, and the header block last. Returns the payload length.
-pub fn write_put(path: &Path, size: u64, nonce: &Nonce, plan: &PutPlan) -> Result<u64, String> {
+/// write the PUT: blobs, index, and the header block last.
+pub fn write_put(path: &Path, size: u64, nonce: &Nonce, plan: &PutPlan) -> Result<PutSize, String> {
     let count = plan.outputs.len() + plan.inputs.len() + 2;
     if count as u64 > MAX_COUNT {
         return Err(format!("PUT: {count} entries exceed the limit of {MAX_COUNT}"));
@@ -172,9 +179,11 @@ pub fn write_put(path: &Path, size: u64, nonce: &Nonce, plan: &PutPlan) -> Resul
     for name in plan.outputs {
         put_index_entry(&mut ix, KIND_OUTPUT, name, 0, 0);
     }
+    let mut store = 0;
     for (name, src) in plan.inputs {
         let (off, len) = w.nar(src)?;
         put_index_entry(&mut ix, KIND_STORE, name, off, len);
+        store += len;
     }
     let (off, len) = w.nar(plan.build_dir)?;
     put_index_entry(&mut ix, KIND_BUILD, "", off, len);
@@ -192,7 +201,10 @@ pub fn write_put(path: &Path, size: u64, nonce: &Nonce, plan: &PutPlan) -> Resul
     let sha = w.sha.finalize();
     file.write_all_at(&header(MAGIC_PUT, nonce, payload_len, index_off, &sha), 0)
         .map_err(io_err)?;
-    Ok(payload_len)
+    Ok(PutSize {
+        payload: payload_len,
+        store,
+    })
 }
 
 // --- OUT ---
@@ -357,6 +369,27 @@ mod tests {
             put_index_entry(&mut ix, kind, name, off, len);
         }
         ix
+    }
+
+    #[test]
+    fn put_counts_only_the_store_inputs_as_image_misses() {
+        let d = std::env::temp_dir().join(format!("orchard-putsize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("build")).unwrap();
+        fs::write(d.join("build/source.tar"), vec![7u8; 100_000]).unwrap();
+        fs::write(d.join(A), b"hello").unwrap();
+        let plan = PutPlan {
+            outputs: &[B.to_string()],
+            inputs: &[(A.to_string(), d.join(A))],
+            build_dir: &d.join("build"),
+            run_sh: b"exit 0\n",
+        };
+        let size = write_put(&d.join("stream"), 4 << 20, &[0; 16], &plan).unwrap();
+        // The NAR of a 5-byte regular file: seven length-prefixed, 8-byte
+        // padded strings ("nix-archive-1" takes 16 bytes, every other one 8).
+        assert_eq!(size.store, 8 + 16 + 6 * (8 + 8));
+        assert!(size.payload > 100_000, "payload {}", size.payload);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// Each case breaks one rule of the OUT index (index_off = 64). The

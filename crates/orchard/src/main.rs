@@ -1,3 +1,4 @@
+mod auto_refresh;
 mod capture;
 mod ch;
 mod cli;
