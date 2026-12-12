@@ -601,6 +601,7 @@ impl DaemonState {
                 &snap_dir,
                 &snap_view,
                 &active_overlay,
+                None,
                 &passt_sock,
                 &self.cfg.console_log_file,
             )
@@ -687,7 +688,7 @@ impl DaemonState {
                 initrd_path: &initrd,
                 disk_path: &active_disk,
                 disk_is_qcow2: is_qcow2,
-                extra_store_disk: extra_store.as_deref(),
+                second_disk: extra_store.as_deref(),
                 passt_sock: passt_path,
                 tap_iface,
                 console_log: &self.cfg.console_log_file,
@@ -1288,14 +1289,12 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
                 let _ = rpc::write_rpc_err(&mut stream, "snapshot capture already in progress");
                 return;
             };
-            let prewarm_path = req.get_str("prewarm_path").map(String::from);
             let debug = req.get_bool("debug").unwrap_or(false);
             let res = match state.cfg.mode {
                 Mode::ExternalBuilder => {
                     let st_for_swap = Arc::clone(&state);
                     external_builder::capture_external_snapshot_with_swap_hook(
                         &state.cfg,
-                        prewarm_path.as_deref(),
                         debug,
                         move || {
                             {
@@ -1743,7 +1742,6 @@ fn spawn_bootstrap_thread(state: Arc<DaemonState>) {
                             let st_for_swap = Arc::clone(&state);
                             match external_builder::capture_external_snapshot_with_swap_hook(
                                 &state.cfg,
-                                None,
                                 false,
                                 move || {
                                     {

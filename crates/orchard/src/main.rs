@@ -5,10 +5,13 @@ mod daemon;
 mod external_builder;
 mod fetch;
 mod json;
+mod nar;
 mod prewarm;
 mod provision;
 mod rpc;
 mod storage;
+mod store_install;
+mod stream;
 mod sys;
 mod vmm;
 

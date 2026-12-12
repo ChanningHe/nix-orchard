@@ -685,6 +685,8 @@ fn build_hfs_image_via_ch(
         None => generate_random_uuid()?,
     };
 
+    let prov = &cfg.provisioning;
+    let image_mib = prov.image_size_mib + prov.store_image_mib + prov.scratch_mib;
     let tmp_img = work_dir.join("macos-ext.img");
     {
         let f = OpenOptions::new()
@@ -693,21 +695,35 @@ fn build_hfs_image_via_ch(
             .truncate(true)
             .open(&tmp_img)
             .map_err(|e| format!("failed to create {}: {e}", tmp_img.display()))?;
-        f.set_len(cfg.provisioning.image_size_mib * 1024 * 1024)
+        f.set_len(image_mib * MIB)
             .map_err(|e| format!("failed to size {}: {e}", tmp_img.display()))?;
     }
 
+    // Partition 1 keeps the first MiB for the GPT; partition 3 gives up the
+    // backup GPT at the end of the file.
     let mut sg = Command::new(&cfg.tools.sgdisk);
     sg.args([
         "-o",
         "-n",
-        "1:2048:0",
+        &format!("1:2048:+{}M", prov.image_size_mib - 1),
         "-t",
         "1:af00",
         "-c",
         "1:macOS",
         "-u",
         &format!("1:{root_uuid}"),
+        "-n",
+        &format!("2:0:+{}M", prov.store_image_mib),
+        "-t",
+        "2:af00",
+        "-c",
+        "2:nixstore",
+        "-n",
+        "3:0:0",
+        "-t",
+        "3:af00",
+        "-c",
+        "3:scratch",
     ])
     .arg(&tmp_img)
     .stdin(Stdio::null())
@@ -844,10 +860,12 @@ pub fn provision_disk_image(
     );
     let meta_path = PathBuf::from(format!("{}.provision-meta", dest_img.display()));
     let expected_meta = format!(
-        "v3|src={}|initrd={}|size_mib={}|nopac={}|uuid={}",
+        "v4|src={}|initrd={}|size_mib={}|store_mib={}|scratch_mib={}|nopac={}|uuid={}",
         source.fingerprint_key(),
         initrd_sig,
         cfg.provisioning.image_size_mib,
+        cfg.provisioning.store_image_mib,
+        cfg.provisioning.scratch_mib,
         nopac,
         cfg.root_uuid.as_deref().unwrap_or("auto")
     );

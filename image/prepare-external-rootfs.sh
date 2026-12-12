@@ -4,7 +4,7 @@ set -euo pipefail
 # Prepare a thin macOS root directory (e.g. extracted RestoreRamDisk, zero baked-in /nix/store)
 # for nix-orchard's experimental Nix 2.32+ `external-builders` + NFSv3 mode:
 #  1. Rewrite arm64e Mach-O binaries for ARMv8.2-A (non-PAC) via rewrite-macho-tree
-#  2. Install Darwin arm64 Mach-O helpers (orchard-ifconfig, orchard-mount-nfs)
+#  2. Install Darwin arm64 Mach-O helpers (orchard-ifconfig, orchard-mount-nfs, orchard-ext-ctl, orchard-store)
 #  3. Install external-builder LaunchDaemon & init script
 #  4. Create mountpoint directories (/nix/store, /private/var/orchard, /build)
 #
@@ -39,8 +39,8 @@ fi
 IMAGE_DIR="${ORCHARD_IMAGE_DIR:-$(cd "$(dirname "$0")" && pwd)}"
 GUEST_TOOLS_BIN="${ORCHARD_GUEST_TOOLS_BIN:-}"
 
-if [ -z "$GUEST_TOOLS_BIN" ] || [ ! -x "$GUEST_TOOLS_BIN/orchard-ifconfig" ] || [ ! -x "$GUEST_TOOLS_BIN/orchard-mount-nfs" ] || [ ! -x "$GUEST_TOOLS_BIN/orchard-ext-ctl" ]; then
-  echo "Error: ORCHARD_GUEST_TOOLS_BIN must point to built orchard-ifconfig, orchard-mount-nfs, and orchard-ext-ctl" >&2
+if [ -z "$GUEST_TOOLS_BIN" ] || [ ! -x "$GUEST_TOOLS_BIN/orchard-ifconfig" ] || [ ! -x "$GUEST_TOOLS_BIN/orchard-mount-nfs" ] || [ ! -x "$GUEST_TOOLS_BIN/orchard-ext-ctl" ] || [ ! -x "$GUEST_TOOLS_BIN/orchard-store" ]; then
+  echo "Error: ORCHARD_GUEST_TOOLS_BIN must point to built orchard-ifconfig, orchard-mount-nfs, orchard-ext-ctl, and orchard-store" >&2
   exit 1
 fi
 
@@ -60,9 +60,11 @@ mkdir -p "$ROOT_DIR/System/Library/LaunchDaemons" \
 cp "$GUEST_TOOLS_BIN/orchard-ifconfig" "$ROOT_DIR/sbin/orchard-ifconfig"
 cp "$GUEST_TOOLS_BIN/orchard-mount-nfs" "$ROOT_DIR/sbin/orchard-mount-nfs"
 cp "$GUEST_TOOLS_BIN/orchard-ext-ctl" "$ROOT_DIR/sbin/orchard-ext-ctl"
+cp "$GUEST_TOOLS_BIN/orchard-store" "$ROOT_DIR/sbin/orchard-store"
 chmod 755 "$ROOT_DIR/sbin/orchard-ifconfig" \
           "$ROOT_DIR/sbin/orchard-mount-nfs" \
-          "$ROOT_DIR/sbin/orchard-ext-ctl"
+          "$ROOT_DIR/sbin/orchard-ext-ctl" \
+          "$ROOT_DIR/sbin/orchard-store"
 
 cp "$IMAGE_DIR/external/orchard-ext-init.sh" "$ROOT_DIR/private/etc/orchard-ext-init.sh"
 chmod 755 "$ROOT_DIR/private/etc/orchard-ext-init.sh"

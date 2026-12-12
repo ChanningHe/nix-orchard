@@ -24,7 +24,6 @@ const MAX_RECORD_BYTES: usize = 512 * 1024;
 const MIN_OCCURRENCES: usize = 2;
 /// Budget for the FWARM frame; the guest agent rejects frames over 64 KiB.
 const FWARM_FRAME_BUDGET: usize = 60 * 1024;
-const FWARM_NFS_PORTS: &str = "20490 20491";
 const NIX_BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 const MAX_NAME_LEN: usize = 211;
 
@@ -268,19 +267,11 @@ pub fn select_trusted(nix: &str, names: &[String]) -> Result<Vec<String>, String
     Ok(trusted_subset(&candidates, &mut verify))
 }
 
-/// `FWARM <nfs> <mount> <store_export> <jobs> <prewarm_path|->`, then one guest
-/// root per line. Roots that would push the frame past the guest's limit are
-/// left out; returns the frame and how many roots it carries.
-pub fn fwarm_command(
-    store_export: &str,
-    jobs: u32,
-    prewarm_path: Option<&str>,
-    roots: &[String],
-) -> (String, usize) {
-    let mut cmd = format!(
-        "FWARM {FWARM_NFS_PORTS} {store_export} {jobs} {}",
-        prewarm_path.filter(|p| !p.is_empty()).unwrap_or("-")
-    );
+/// `FWARM <jobs>`, then one guest root per line. Roots that would push the
+/// frame past the guest's limit are left out; returns the frame and how many
+/// roots it carries.
+pub fn fwarm_command(jobs: u32, roots: &[String]) -> (String, usize) {
+    let mut cmd = format!("FWARM {jobs}");
     let mut used = 0;
     for name in roots {
         let line = format!("{STORE_DIR}/{name}\n");
@@ -485,17 +476,10 @@ mod tests {
     #[test]
     fn fwarm_frame_carries_one_guest_root_per_line() {
         let roots = vec![A.to_string(), B.to_string()];
-        let (cmd, used) = fwarm_command("/nix/store", 8, None, &roots);
+        let (cmd, used) = fwarm_command(8, &roots);
         assert_eq!(used, 2);
-        assert_eq!(
-            cmd,
-            format!("FWARM 20490 20491 /nix/store 8 -\n/nix/store/{A}\n/nix/store/{B}\n")
-        );
-        let (cmd, used) = fwarm_command("/nix/store", 8, Some("/p"), &[]);
-        assert_eq!(
-            (cmd.as_str(), used),
-            ("FWARM 20490 20491 /nix/store 8 /p", 0)
-        );
+        assert_eq!(cmd, format!("FWARM 8\n/nix/store/{A}\n/nix/store/{B}\n"));
+        assert_eq!(fwarm_command(8, &[]), ("FWARM 8".to_string(), 0));
     }
 
     #[test]
@@ -503,7 +487,7 @@ mod tests {
         let roots: Vec<String> = (0..2000)
             .map(|i| format!("{}-{i:0>150}", &A[..32]))
             .collect();
-        let (cmd, used) = fwarm_command("/nix/store", 8, None, &roots);
+        let (cmd, used) = fwarm_command(8, &roots);
         assert!(cmd.len() <= 64 * 1024);
         assert!(used > 0 && used < roots.len());
         assert_eq!(cmd.lines().count(), used + 1);

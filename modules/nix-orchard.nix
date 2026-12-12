@@ -156,6 +156,8 @@ let
       ipsw_path = cfg.provisioning.ipswPath;
       ramdisk_sha256 = cfg.provisioning.ramdiskSha256;
       image_size_mib = cfg.provisioning.imageSizeMiB;
+      store_image_mib = cfg.provisioning.storeImageMiB;
+      scratch_mib = cfg.provisioning.scratchMiB;
       nopac = cfg.provisioning.nopac;
     };
     external_builder = {
@@ -163,6 +165,7 @@ let
       timeout_sec = cfg.externalBuilder.timeoutSeconds;
       restore_mode = cfg.externalBuilder.restoreMode;
       snapshot_dir = "${cfg.stateDir}/external-snapshot";
+      stream_disk_mib = cfg.externalBuilder.streamDiskMiB;
     };
     tools = {
       cloud_hypervisor =
@@ -180,6 +183,7 @@ let
       ssh = "${pkgs.openssh}/bin/ssh";
       ssh_keygen = "${pkgs.openssh}/bin/ssh-keygen";
       nix = "${nixPkg}/bin/nix";
+      nix_store = "${nixPkg}/bin/nix-store";
       curl = "${pkgs.curl}/bin/curl";
       tar = "${pkgs.gnutar}/bin/tar";
       zstd = "${pkgs.zstd}/bin/zstd";
@@ -251,6 +255,18 @@ in
         description = "Size (MiB) of the auto-provisioned thin HFS+ macOS root disk image.";
       };
 
+      storeImageMiB = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 32768;
+        description = "Size (MiB) of the sparse HFSX store image partition (disk0s2) added to the provisioned disk.";
+      };
+
+      scratchMiB = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 65536;
+        description = "Size (MiB) of the sparse HFSX scratch partition (disk0s3) that receives build outputs in the guest.";
+      };
+
       nopac = lib.mkOption {
         type = lib.types.enum [ "auto" "always" "never" ];
         default = "auto";
@@ -281,6 +297,12 @@ in
         type = lib.types.enum [ "auto" "copy" "ondemand" ];
         default = "auto";
         description = "Cloud Hypervisor memory restore mode ('auto' uses ondemand when unprivileged userfaultfd is enabled, else 'copy').";
+      };
+
+      streamDiskMiB = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 65536;
+        description = "Size (MiB) of the sparse per-build stream disk that carries the inputs into the guest and the outputs back; bounds both directions.";
       };
     };
 

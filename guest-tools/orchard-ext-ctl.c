@@ -3,50 +3,36 @@
  * external-builders warm-snapshot mode.
  *
  * Uses pure libSystem.B.dylib (zero CoreFoundation/IOKit/libobjc dependencies).
- * Listens on TCP 0.0.0.0:<port> (default 7777) and auto-detects framed vs legacy
- * text protocol on every accepted connection:
+ * Listens on TCP 0.0.0.0:<port> (default 7777). Every command is a frame: 0x01 +
+ * u32_be(len) + UTF-8 command; a connection that starts any other way is closed.
+ * Responses are always 1-byte type + u32_be(len) + payload:
+ *   0x10 OK    (optional payload)
+ *   0x11 STAGE (ASCII stage name, e.g. UNPACKING, RUNNING, PACKING)
+ *   0x12 LOG   (raw binary-clean stdout/stderr bytes streamed via pipe(2))
+ *   0x13 DONE  (ASCII decimal exit code, e.g. "0")
+ *   0x14 ERR   (ASCII error message)
+ *   0x15 PONG  ("ready")
  *
- * 1) Framed binary protocol (client sends 0x01 + u32_be(len) + UTF-8 command):
- *    Responses are always 1-byte type + u32_be(len) + payload:
- *      0x10 OK    (optional payload)
- *      0x11 STAGE (ASCII stage name, e.g. MOUNTING, STAGING, RUNNING, UNMOUNTING)
- *      0x12 LOG   (raw binary-clean stdout/stderr bytes streamed via pipe(2))
- *      0x13 DONE  (ASCII decimal exit code, e.g. "0")
- *      0x14 ERR   (ASCII error message)
- *      0x15 PONG  ("ready")
+ * Commands:
+ *   FPING
+ *     -> sync() x2 -> 0x15 PONG "ready"
  *
- *    Commands:
- *      FPING
- *        -> sync() x2 -> 0x15 PONG "ready"
+ *   FWARM <jobs>[\n<root>\n<root>...]
+ *     -> writes the lines after the first one (dyld pre-warm roots) to
+ *        <roots_file>, runs "<runner> --warm <jobs> <roots_file|->" streaming
+ *        output as 0x12 LOG (and any fd 3 stage lines as 0x11 STAGE) ->
+ *        0x13 DONE "<rc>", then returns to accept()
  *
- *      FWARM <nfs_port> <mount_port> <store_export> <jobs> <prewarm_path|->
- *            [\n<root>\n<root>...]
- *        -> writes the lines after the first one (dyld pre-warm roots) to
- *           <roots_file>, runs "<runner> --warm <nfs_port> <mount_port>
- *           <store_export> <jobs> <prewarm_path|-> <roots_file|->" streaming
- *           output as 0x12 LOG (and any fd 3 stage lines as 0x11 STAGE) ->
- *           0x13 DONE "<rc>", then returns to accept()
+ *   FCHECK
+ *     -> runs "<runner> --check" like FWARM (dyld closure self-check)
  *
- *      FCHECK
- *        -> runs "<runner> --check" like FWARM (dyld closure self-check)
- *
- *      FRUN <epoch> <nfs_port> <mount_port> <store_export> <ctrl_export>
- *        -> settimeofday(epoch) if epoch > 0, sends 0x10 OK "", closes listen
- *           socket, runs "<runner> --run ..." with ORCHARD_STREAM_LOGS=1 and
- *           ORCHARD_STAGE_FD=3, streams fd 1/2 as 0x12 LOG and fd 3 lines as
- *           0x11 STAGE, waits for child, sends 0x13 DONE "<rc>", closes socket,
- *           and exits with <rc>.
- *
- * 2) Legacy ASCII line protocol (first byte != 0x01, backwards-compatible):
- *      PING
- *        -> sync() x2 -> "PONG\n"
- *      WARM <nfs_port> <mount_port> <store_export> [prewarm_path]
- *        -> runs "<runner> --warm ... 1 <prewarm_path|-> -" -> "WARMED <rc>\n",
- *           returns to accept()
- *      RUN <epoch> <nfs_port> <mount_port> <store_export> <ctrl_export>
- *        -> settimeofday(epoch) if epoch > 1000000000, replies "OK\n", closes
- *           listen socket, runs "<runner> --run ...", replies "DONE <rc>\n",
- *           and exits with <rc>.
+ *   FRUN <epoch> <nonce>
+ *     -> <nonce> must be 32 lower-case hex digits (the stream disk nonce), else
+ *        0x14 ERR; settimeofday(epoch) if epoch > 0, sends 0x10 OK "", closes
+ *        listen socket, runs "<runner> --run <nonce>" with ORCHARD_STREAM_LOGS=1
+ *        and ORCHARD_STAGE_FD=3, streams fd 1/2 as 0x12 LOG and fd 3 lines as
+ *        0x11 STAGE, waits for child, sends 0x13 DONE "<rc>", closes socket,
+ *        and exits with <rc>.
  *
  * Usage:
  *   orchard-ext-ctl <port> <runner_script> [roots_file]
@@ -235,10 +221,6 @@ static int write_all(int fd, const void *buf, size_t len) {
     return 0;
 }
 
-static int write_str(int fd, const char *s) {
-    return write_all(fd, s, strlen(s));
-}
-
 static int write_frame(int fd, uint8_t type, const void *payload, uint32_t len) {
     uint8_t hdr[5];
     hdr[0] = type;
@@ -252,31 +234,6 @@ static int write_frame(int fd, uint8_t type, const void *payload, uint32_t len) 
 
 static int write_frame_str(int fd, uint8_t type, const char *s) {
     return write_frame(fd, type, s, (uint32_t)strlen(s));
-}
-
-static int read_line_rest(int fd, uint8_t first, char *buf, size_t cap) {
-    size_t n = 0;
-    if (first == '\n') {
-        buf[0] = '\0';
-        return 0;
-    }
-    if (first != '\r' && n + 1 < cap) {
-        buf[n++] = (char)first;
-    }
-    while (n + 1 < cap) {
-        char c = 0;
-        long r = read(fd, &c, 1);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (r == 0) break;
-        if (c == '\r') continue;
-        if (c == '\n') break;
-        buf[n++] = c;
-    }
-    buf[n] = '\0';
-    return (int)n;
 }
 
 static int split_tokens(char *line, char **out, int max_toks) {
@@ -302,23 +259,6 @@ static int wait_child(int pid) {
         return (status >> 8) & 0xff;
     }
     return 128 + (status & 0x7f);
-}
-
-static int run_child_legacy(int cfd, int lfd, int ufd, char *const argv[], char *const envp[]) {
-    int pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "orchard-ext-ctl: fork failed: %s\n", strerror(errno));
-        return 127;
-    }
-    if (pid == 0) {
-        if (cfd >= 0) close(cfd);
-        if (lfd >= 0) close(lfd);
-        if (ufd >= 0) close(ufd);
-        execve(argv[0], argv, envp);
-        fprintf(stderr, "orchard-ext-ctl: execve(%s) failed: %s\n", argv[0], strerror(errno));
-        _exit(127);
-    }
-    return wait_child(pid);
 }
 
 static void build_stream_env(char *const base_envp[], char **out, int max_out) {
@@ -484,6 +424,22 @@ static int run_child_framed(int cfd, int lfd, int ufd, char *const argv[], char 
     return wait_child(pid);
 }
 
+static int is_decimal(const char *s) {
+    size_t n = strlen(s);
+    if (n == 0 || n > 4) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+
+/* The stream disk nonce: exactly 32 lower-case hex digits. */
+static int is_nonce(const char *s) {
+    if (strlen(s) != 32) return 0;
+    for (int i = 0; i < 32; i++)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0;
+    return 1;
+}
+
 /* Write the FWARM roots to `path` (0600, never through a symlink). */
 static int write_roots_file(const char *path, const char *body, size_t len) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
@@ -513,9 +469,9 @@ static void handle_fwarm(int cfd, int lfd, int ufd, char *runner, const char *ro
         *body++ = '\0';
         body_len = strlen(body);
     }
-    char *toks[8];
-    int ntoks = split_tokens(frame, toks, 8);
-    if (ntoks < 6) {
+    char *toks[3];
+    int ntoks = split_tokens(frame, toks, 3);
+    if (ntoks != 2 || !is_decimal(toks[1])) {
         write_frame_str(cfd, FRAME_ERR, "invalid FWARM arguments");
         return;
     }
@@ -531,8 +487,7 @@ static void handle_fwarm(int cfd, int lfd, int ufd, char *runner, const char *ro
         }
         roots_arg = (char *)roots_path;
     }
-    char *cargv[] = {"/bin/sh", runner, "--warm", toks[1], toks[2], toks[3], toks[4], toks[5],
-                     roots_arg, NULL};
+    char *cargv[] = {"/bin/sh", runner, "--warm", toks[1], roots_arg, NULL};
     int rc = run_child_framed(cfd, lfd, ufd, cargv, envp);
     char rc_buf[32];
     snprintf(rc_buf, sizeof(rc_buf), "%d", rc);
@@ -638,161 +593,80 @@ int main(int argc, char **argv, char **envp) {
             continue;
         }
 
-        if (b0 == FRAME_CMD_MAGIC) {
-            /* Framed binary protocol */
-            uint8_t len_hdr[4];
-            if (read_exact(cfd, len_hdr, sizeof(len_hdr)) < 0) {
-                close(cfd);
-                continue;
-            }
-            uint32_t flen = from_be32(len_hdr);
-            if (flen == 0) {
-                write_frame_str(cfd, FRAME_ERR, "empty command");
-                close(cfd);
-                continue;
-            }
-            if (flen > MAX_FRAME_LEN) {
-                write_frame_str(cfd, FRAME_ERR, "frame too large");
-                close(cfd);
-                continue;
-            }
-            if (read_exact(cfd, g_frame_buf, (size_t)flen) < 0) {
-                close(cfd);
-                continue;
-            }
-            g_frame_buf[flen] = '\0';
-
-            if (strncmp(g_frame_buf, "FWARM ", 6) == 0) {
-                handle_fwarm(cfd, lfd, ufd, runner, roots_path, g_frame_buf, envp);
-                close(cfd);
-                continue;
-            }
-
-            char *toks[8];
-            int ntoks = split_tokens(g_frame_buf, toks, 8);
-            if (ntoks <= 0) {
-                write_frame_str(cfd, FRAME_ERR, "empty command");
-                close(cfd);
-                continue;
-            }
-
-            if (strcmp(toks[0], "FPING") == 0) {
-                sync();
-                sync();
-                write_frame_str(cfd, FRAME_PONG, "ready");
-                close(cfd);
-                continue;
-            }
-
-            if (strcmp(toks[0], "FCHECK") == 0) {
-                char *cargv[] = {"/bin/sh", runner, "--check", NULL};
-                int rc = run_child_framed(cfd, lfd, ufd, cargv, envp);
-                char rc_buf[32];
-                snprintf(rc_buf, sizeof(rc_buf), "%d", rc);
-                write_frame_str(cfd, FRAME_DONE, rc_buf);
-                close(cfd);
-                continue;
-            }
-
-            if (strcmp(toks[0], "FRUN") == 0) {
-                if (ntoks < 6) {
-                    write_frame_str(cfd, FRAME_ERR, "invalid FRUN arguments");
-                    close(cfd);
-                    continue;
-                }
-                unsigned long epoch = strtoul(toks[1], NULL, 10);
-                if (epoch > 0UL) {
-                    struct timeval stv;
-                    memset(&stv, 0, sizeof(stv));
-                    stv.tv_sec = (int64_t)epoch;
-                    stv.tv_usec = 0;
-                    settimeofday(&stv, NULL);
-                }
-                write_frame(cfd, FRAME_OK, NULL, 0);
-                close(lfd);
-                lfd = -1;
-                if (ufd >= 0) {
-                    close(ufd);
-                    ufd = -1;
-                }
-
-                char *cargv[8];
-                cargv[0] = "/bin/sh";
-                cargv[1] = runner;
-                cargv[2] = "--run";
-                cargv[3] = toks[2]; /* nfs_port */
-                cargv[4] = toks[3]; /* mount_port */
-                cargv[5] = toks[4]; /* store_export */
-                cargv[6] = toks[5]; /* ctrl_export */
-                cargv[7] = NULL;
-
-                int rc = run_child_framed(cfd, lfd, ufd, cargv, envp);
-                char rc_buf[32];
-                snprintf(rc_buf, sizeof(rc_buf), "%d", rc);
-                write_frame_str(cfd, FRAME_DONE, rc_buf);
-                close(cfd);
-                return rc;
-            }
-
-            write_frame_str(cfd, FRAME_ERR, "unknown command");
+        if (b0 != FRAME_CMD_MAGIC) {
             close(cfd);
             continue;
         }
 
-        /* Legacy ASCII line protocol (100% backwards-compatible) */
-        char line[4096];
-        int n = read_line_rest(cfd, b0, line, sizeof(line));
-        if (n <= 0) {
+        uint8_t len_hdr[4];
+        if (read_exact(cfd, len_hdr, sizeof(len_hdr)) < 0) {
+            close(cfd);
+            continue;
+        }
+        uint32_t flen = from_be32(len_hdr);
+        if (flen == 0) {
+            write_frame_str(cfd, FRAME_ERR, "empty command");
+            close(cfd);
+            continue;
+        }
+        if (flen > MAX_FRAME_LEN) {
+            write_frame_str(cfd, FRAME_ERR, "frame too large");
+            close(cfd);
+            continue;
+        }
+        if (read_exact(cfd, g_frame_buf, (size_t)flen) < 0) {
+            close(cfd);
+            continue;
+        }
+        g_frame_buf[flen] = '\0';
+
+        if (strncmp(g_frame_buf, "FWARM ", 6) == 0) {
+            handle_fwarm(cfd, lfd, ufd, runner, roots_path, g_frame_buf, envp);
             close(cfd);
             continue;
         }
 
         char *toks[8];
-        int ntoks = split_tokens(line, toks, 8);
+        int ntoks = split_tokens(g_frame_buf, toks, 8);
         if (ntoks <= 0) {
+            write_frame_str(cfd, FRAME_ERR, "empty command");
             close(cfd);
             continue;
         }
 
-        if (strcmp(toks[0], "PING") == 0) {
+        if (strcmp(toks[0], "FPING") == 0) {
             sync();
             sync();
-            write_str(cfd, "PONG\n");
+            write_frame_str(cfd, FRAME_PONG, "ready");
             close(cfd);
             continue;
         }
 
-        if (strcmp(toks[0], "WARM") == 0 && ntoks >= 4) {
-            char *cargv[12];
-            int ci = 0;
-            cargv[ci++] = "/bin/sh";
-            cargv[ci++] = runner;
-            cargv[ci++] = "--warm";
-            cargv[ci++] = toks[1]; /* nfs_port */
-            cargv[ci++] = toks[2]; /* mount_port */
-            cargv[ci++] = toks[3]; /* store_export */
-            cargv[ci++] = "1";     /* jobs */
-            cargv[ci++] = ntoks >= 5 ? toks[4] : "-"; /* prewarm path */
-            cargv[ci++] = "-";     /* no dyld pre-warm roots */
-            cargv[ci] = NULL;
-            int rc = run_child_legacy(cfd, lfd, ufd, cargv, envp);
-            char rep[64];
-            snprintf(rep, sizeof(rep), "WARMED %d\n", rc);
-            write_str(cfd, rep);
+        if (strcmp(toks[0], "FCHECK") == 0) {
+            char *cargv[] = {"/bin/sh", runner, "--check", NULL};
+            int rc = run_child_framed(cfd, lfd, ufd, cargv, envp);
+            char rc_buf[32];
+            snprintf(rc_buf, sizeof(rc_buf), "%d", rc);
+            write_frame_str(cfd, FRAME_DONE, rc_buf);
             close(cfd);
             continue;
         }
 
-        if (strcmp(toks[0], "RUN") == 0 && ntoks >= 6) {
+        if (strcmp(toks[0], "FRUN") == 0) {
+            if (ntoks != 3 || !is_nonce(toks[2])) {
+                write_frame_str(cfd, FRAME_ERR, "invalid FRUN arguments");
+                close(cfd);
+                continue;
+            }
             unsigned long epoch = strtoul(toks[1], NULL, 10);
-            if (epoch > 1000000000UL) {
+            if (epoch > 0UL) {
                 struct timeval stv;
                 memset(&stv, 0, sizeof(stv));
                 stv.tv_sec = (int64_t)epoch;
                 stv.tv_usec = 0;
                 settimeofday(&stv, NULL);
             }
-            write_str(cfd, "OK\n");
+            write_frame(cfd, FRAME_OK, NULL, 0);
             close(lfd);
             lfd = -1;
             if (ufd >= 0) {
@@ -800,25 +674,16 @@ int main(int argc, char **argv, char **envp) {
                 ufd = -1;
             }
 
-            char *cargv[8];
-            cargv[0] = "/bin/sh";
-            cargv[1] = runner;
-            cargv[2] = "--run";
-            cargv[3] = toks[2]; /* nfs_port */
-            cargv[4] = toks[3]; /* mount_port */
-            cargv[5] = toks[4]; /* store_export */
-            cargv[6] = toks[5]; /* ctrl_export */
-            cargv[7] = NULL;
-
-            int rc = run_child_legacy(cfd, lfd, ufd, cargv, envp);
-            char rep[64];
-            snprintf(rep, sizeof(rep), "DONE %d\n", rc);
-            write_str(cfd, rep);
+            char *cargv[] = {"/bin/sh", runner, "--run", toks[2], NULL};
+            int rc = run_child_framed(cfd, lfd, ufd, cargv, envp);
+            char rc_buf[32];
+            snprintf(rc_buf, sizeof(rc_buf), "%d", rc);
+            write_frame_str(cfd, FRAME_DONE, rc_buf);
             close(cfd);
             return rc;
         }
 
-        write_str(cfd, "ERR unknown command\n");
+        write_frame_str(cfd, FRAME_ERR, "unknown command");
         close(cfd);
     }
 }

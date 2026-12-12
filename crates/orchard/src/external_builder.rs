@@ -1,8 +1,9 @@
 //! Nix 2.32+ `external-builders` v1 implementation and warm snapshot capture.
 //!
-//! Supports both the framed guest control protocol (magic `0x01` with live
-//! pushed `LOG`/`STAGE`/`DONE` frames and zero NFS polling) and legacy text
-//! protocol (`PING`/`WARM`/`RUN` + `build.log` tailing).
+//! A build travels on the per-build stream disk (`stream`): the host writes the
+//! PUT before the VM starts, the guest control agent runs it on `FRUN` and
+//! pushes `LOG`/`STAGE`/`DONE` frames, and after `DONE 0` the host installs the
+//! outputs from the guest's OUT (`store_install`).
 
 use crate::ch;
 use crate::config::Config;
@@ -10,14 +11,16 @@ use crate::json::{self, JsonValue};
 use crate::prewarm::{self, PrewarmMeta};
 use crate::rpc;
 use crate::storage;
+use crate::store_install;
+use crate::stream::{self, Nonce, PutPlan};
 use crate::sys::{self, FileLock};
 use crate::vmm::{self, ChColdParams, ManagedChild};
-use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,13 +33,9 @@ pub const FRAME_DONE: u8 = 0x13;
 pub const FRAME_ERR: u8 = 0x14;
 pub const FRAME_PONG: u8 = 0x15;
 
-/// unfsd NFS and MOUNT ports. A build binds them inside its private network
-/// namespace, so they never collide with another build. The warm snapshot's guest
-/// keeps an NFS mount of these ports, so capture must serve them too.
-const NFS_PORT: u16 = 20490;
-const MOUNT_PORT: u16 = 20491;
 /// Port passt forwards to the guest control agent, inside the build's namespace.
 const CTRL_PORT: u16 = 17777;
+const MIB: u64 = 1 << 20;
 
 #[derive(Debug, Clone)]
 pub struct BuildRequest {
@@ -47,6 +46,7 @@ pub struct BuildRequest {
     pub input_paths: Vec<String>,
     pub store_dir: String,
     pub real_store_dir: String,
+    pub tmp_dir: String,
     pub tmp_dir_in_sandbox: String,
     pub top_tmp_dir: String,
 }
@@ -74,7 +74,7 @@ impl BuildRequest {
         let builder = req_str("builder")?;
         let store_dir = req_str("storeDir")?;
         let real_store_dir = req_str("realStoreDir")?;
-        let _tmp_dir = req_str("tmpDir")?;
+        let tmp_dir = req_str("tmpDir")?;
         let tmp_dir_in_sandbox = root
             .get_str("tmpDirInSandbox")
             .unwrap_or("/build")
@@ -110,6 +110,14 @@ impl BuildRequest {
                 env.insert(k.clone(), s.to_string());
             }
         }
+        // The guest has no network, and Nix gives fixed-output builds network access.
+        if env.get("NIX_OUTPUT_CHECKED").map(String::as_str) == Some("1") {
+            return Err(
+                "fixed-output derivations are not supported by the orchard external builder; \
+                 build this derivation on another builder"
+                    .into(),
+            );
+        }
 
         let out_obj = root
             .get_object("outputs")
@@ -129,10 +137,69 @@ impl BuildRequest {
             input_paths,
             store_dir,
             real_store_dir,
+            tmp_dir,
             tmp_dir_in_sandbox,
             top_tmp_dir,
         })
     }
+
+    /// Base name of a store path under `storeDir`, checked against the store grammar.
+    fn store_name<'a>(&self, path: &'a str, what: &str) -> Result<&'a str, String> {
+        let dir = self.store_dir.trim_end_matches('/');
+        path.strip_prefix(dir)
+            .and_then(|p| p.strip_prefix('/'))
+            .filter(|n| prewarm::is_store_name(n))
+            .ok_or_else(|| format!("{what} {path:?} is not a store path under {dir}"))
+    }
+
+    /// The declared outputs' base names.
+    pub fn output_names(&self) -> Result<Vec<String>, String> {
+        self.outputs
+            .values()
+            .map(|p| self.store_name(p, "output").map(String::from))
+            .collect()
+    }
+
+    /// Each input's base name with the path its contents are read from.
+    fn input_sources(&self) -> Result<Vec<(String, PathBuf)>, String> {
+        let mut names = BTreeSet::new();
+        for p in &self.input_paths {
+            names.insert(self.store_name(p, "input")?);
+        }
+        let real = Path::new(&self.real_store_dir);
+        Ok(names
+            .into_iter()
+            .map(|n| (n.to_string(), real.join(n)))
+            .collect())
+    }
+}
+
+/// Create the stream disk `stream_path` and write this build's PUT to it
+/// (`orchard stream-put`). Returns the payload length.
+pub fn put_build(cfg: &Config, req: &BuildRequest, stream_path: &Path, nonce: &Nonce) -> Result<u64, String> {
+    let outputs = req.output_names()?;
+    let inputs = req.input_sources()?;
+    let run_sh = generate_run_script(req, cfg.resources.cpus);
+    let plan = PutPlan {
+        outputs: &outputs,
+        inputs: &inputs,
+        build_dir: Path::new(&req.tmp_dir),
+        run_sh: run_sh.as_bytes(),
+    };
+    stream::write_put(stream_path, cfg.external_builder.stream_disk_mib * MIB, nonce, &plan)
+}
+
+/// Verify the OUT on `stream_path` and install the declared outputs into
+/// `realStoreDir` (`orchard stream-get`).
+pub fn get_build(
+    cfg: &Config,
+    req: &BuildRequest,
+    stream_path: &Path,
+    nonce: &Nonce,
+) -> Result<store_install::Installed, String> {
+    let outputs = req.output_names()?;
+    let out = stream::read_out(stream_path, nonce)?;
+    store_install::install(&cfg.tools.nix_store, Path::new(&req.real_store_dir), &outputs, &out)
 }
 
 pub fn sh_quote(s: &str) -> String {
@@ -195,20 +262,6 @@ pub fn generate_run_script(req: &BuildRequest, xnu_cpus: u32) -> String {
     lines.join("\n") + "\n"
 }
 
-pub fn cleanup_partial_outputs(req: &BuildRequest) {
-    let store_prefix = format!("{}/", req.store_dir.trim_end_matches('/'));
-    let real_store = Path::new(req.real_store_dir.trim_end_matches('/'));
-    for out_path in req.outputs.values() {
-        let Some(name) = out_path.strip_prefix(&store_prefix) else {
-            continue;
-        };
-        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-            continue;
-        }
-        storage::make_writable_and_remove_all(&real_store.join(name));
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct SnapshotMeta {
     pub fingerprint: String,
@@ -224,11 +277,6 @@ fn snapshot_meta_json(fp: &str, epoch: u64, prewarm: &PrewarmMeta) -> JsonValue 
         ("prewarm", prewarm.to_json()),
     ])
 }
-
-/// Handles the capture guest holds, as "dev ino gen path" lines recorded by
-/// the capture unfsd. A build's fresh unfsd preloads them: resolving a handle
-/// it has never seen otherwise searches the whole host file system.
-const FH_PRELOAD_FILE: &str = "nfs-fh.preload";
 
 pub fn read_snapshot_meta(snapshot_dir: &Path) -> Option<SnapshotMeta> {
     let vm_dir = snapshot_dir.join("vm");
@@ -459,7 +507,7 @@ impl Drop for SlotGuard {
     }
 }
 
-// --- Framed + Legacy Guest Control Protocol ---
+// --- Framed guest control protocol ---
 
 fn write_framed_cmd(stream: &mut TcpStream, cmd: &str) -> io::Result<()> {
     let bytes = cmd.as_bytes();
@@ -504,61 +552,24 @@ fn read_guest_frame(stream: &mut TcpStream) -> io::Result<Option<(u8, Vec<u8>)>>
     Ok(Some((t, payload)))
 }
 
-fn legacy_ctl_exchange(ctrl_port: u16, line: &str, timeout: Duration) -> Option<String> {
+fn try_framed_ping(ctrl_port: u16, timeout: Duration) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], ctrl_port));
-    let mut s = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
     let _ = s.set_nodelay(true);
     let _ = s.set_read_timeout(Some(timeout));
     let _ = s.set_write_timeout(Some(timeout));
-    let wire = format!("{line}\n");
-    s.write_all(wire.as_bytes()).ok()?;
-    let mut buf = Vec::with_capacity(256);
-    let mut tmp = [0u8; 256];
-    loop {
-        match s.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if buf.contains(&b'\n') {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let text = String::from_utf8_lossy(&buf).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
-}
-
-fn try_framed_ping(ctrl_port: u16, timeout: Duration) -> Result<bool, bool> {
-    // Ok(true) = framed PONG received
-    // Ok(false) = legacy guest detected (non-frame response)
-    // Err(true) = transient connect/timeout error (retry)
-    let addr = SocketAddr::from(([127, 0, 0, 1], ctrl_port));
-    let mut s = TcpStream::connect_timeout(&addr, timeout).map_err(|_| true)?;
-    let _ = s.set_nodelay(true);
-    let _ = s.set_read_timeout(Some(timeout));
-    let _ = s.set_write_timeout(Some(timeout));
-    write_framed_cmd(&mut s, "FPING").map_err(|_| true)?;
-    match read_guest_frame(&mut s) {
-        Ok(Some((FRAME_PONG, _))) | Ok(Some((FRAME_OK, _))) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(false),
-        _ => Err(true),
-    }
+    write_framed_cmd(&mut s, "FPING").is_ok()
+        && matches!(read_guest_frame(&mut s), Ok(Some((FRAME_PONG | FRAME_OK, _))))
 }
 
 fn wait_for_guest_ping(
     ctrl_port: u16,
     ch_proc: &mut ManagedChild,
     timeout: Duration,
-) -> Result<bool, String> {
-    // Returns Ok(true) if guest supports framed protocol, Ok(false) if legacy text protocol
+) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let mut try_framed = true;
     while Instant::now() < deadline {
         if sys::shutdown_requested() {
             return Err("interrupted while waiting for guest control agent".into());
@@ -568,25 +579,13 @@ fn wait_for_guest_ping(
                 "cloud-hypervisor exited before guest control agent responded ({st})"
             ));
         }
-        if try_framed {
-            match try_framed_ping(ctrl_port, Duration::from_secs(1)) {
-                Ok(true) => return Ok(true),
-                Ok(false) => {
-                    try_framed = false;
-                }
-                Err(_) => {}
-            }
-        }
-        if !try_framed
-            && legacy_ctl_exchange(ctrl_port, "PING", Duration::from_secs(1)).as_deref()
-                == Some("PONG")
-        {
-            return Ok(false);
+        if try_framed_ping(ctrl_port, Duration::from_secs(1)) {
+            return Ok(());
         }
         thread::sleep(Duration::from_millis(50));
     }
     Err(format!(
-        "timed out after {}s waiting for guest orchard-ext-ctl PING/PONG",
+        "timed out after {}s waiting for guest orchard-ext-ctl FPING",
         timeout.as_secs()
     ))
 }
@@ -641,29 +640,11 @@ struct WarmOutcome {
 
 fn guest_warm_store(
     ctrl_port: u16,
-    framed: bool,
-    store_export: &str,
-    prewarm_path: Option<&str>,
     jobs: u32,
     roots: &[String],
     debug: bool,
 ) -> Result<WarmOutcome, String> {
-    if !framed {
-        let extra = prewarm_path
-            .filter(|s| !s.is_empty())
-            .map(|s| format!(" {s}"))
-            .unwrap_or_default();
-        let cmd = format!("WARM {NFS_PORT} {MOUNT_PORT} {store_export}{extra}");
-        let rep = legacy_ctl_exchange(ctrl_port, &cmd, Duration::from_secs(30));
-        if rep.as_deref() != Some("WARMED 0") {
-            return Err(format!("guest WARM failed: {rep:?}"));
-        }
-        return Ok(WarmOutcome {
-            roots: 0,
-            report: BTreeMap::new(),
-        });
-    }
-    let (cmd, used) = prewarm::fwarm_command(store_export, jobs, prewarm_path, roots);
+    let (cmd, used) = prewarm::fwarm_command(jobs, roots);
     if used < roots.len() {
         eprintln!(
             "orchard(snap): WARN: FWARM frame holds {used} of {} pre-warm roots",
@@ -746,38 +727,32 @@ fn prewarm_roots(cfg: &Config) -> Result<Vec<String>, String> {
     Ok(trusted)
 }
 
-enum GuestSession {
-    Framed(TcpStream),
-    Legacy(TcpStream),
-}
-
-/// Floor for waiting on the RUN acknowledgement once the agent answered PING.
+/// Floor for waiting on the FRUN acknowledgement once the agent answered FPING.
 const MIN_RUN_ACK_WAIT: Duration = Duration::from_secs(30);
 
 /// Start the build in the guest.
 ///
-/// `FRUN`/`RUN` is not idempotent: the guest replies OK, closes its listener and
+/// `FRUN` is not idempotent: the guest replies OK, closes its listener and
 /// streams the build over that one connection. Readiness is therefore proven
-/// with the idempotent PING first, and the run command is sent exactly once,
-/// waiting for its OK for the whole remaining deadline. A cold-booting guest
-/// can take seconds to answer; abandoning the connection would orphan a build
-/// that is already running.
+/// with the idempotent FPING first, and FRUN is sent exactly once, waiting for
+/// its OK for the whole remaining deadline. A cold-booting guest can take
+/// seconds to answer; abandoning the connection would orphan a build that is
+/// already running.
 fn trigger_guest_run(
     ctrl_port: u16,
     ch_proc: &mut ManagedChild,
-    store_export: &str,
-    ctrl_export: &str,
+    nonce: &Nonce,
     timeout: Duration,
-) -> Result<GuestSession, String> {
+) -> Result<TcpStream, String> {
     let deadline = Instant::now() + timeout;
-    let framed = wait_for_guest_ping(ctrl_port, ch_proc, timeout)?;
+    wait_for_guest_ping(ctrl_port, ch_proc, timeout)?;
     let remaining = deadline
         .saturating_duration_since(Instant::now())
         .max(MIN_RUN_ACK_WAIT);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], ctrl_port));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("connect for guest RUN failed: {e}"))?;
+        .map_err(|e| format!("connect for guest FRUN failed: {e}"))?;
     let _ = s.set_nodelay(true);
     let _ = s.set_read_timeout(Some(remaining));
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
@@ -786,58 +761,169 @@ fn trigger_guest_run(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let args = format!("{epoch} {NFS_PORT} {MOUNT_PORT} {store_export} {ctrl_export}");
-
-    if framed {
-        write_framed_cmd(&mut s, &format!("FRUN {args}"))
-            .map_err(|e| format!("write FRUN failed: {e}"))?;
-        return match read_guest_frame(&mut s) {
-            Ok(Some((FRAME_OK, _))) => {
-                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                Ok(GuestSession::Framed(s))
-            }
-            other => Err(format!("guest did not acknowledge FRUN: {other:?}")),
-        };
-    }
-
-    s.write_all(format!("RUN {args}\n").as_bytes())
-        .map_err(|e| format!("write RUN failed: {e}"))?;
-    let mut buf = Vec::with_capacity(64);
-    let mut b = [0u8; 1];
-    while buf.len() < 128 {
-        match s.read(&mut b) {
-            Ok(1) if b[0] == b'\n' => break,
-            Ok(1) => buf.push(b[0]),
-            Ok(_) => break,
-            Err(e) => return Err(format!("guest did not acknowledge RUN: {e}")),
+    write_framed_cmd(&mut s, &format!("FRUN {epoch} {}", stream::nonce_hex(nonce)))
+        .map_err(|e| format!("write FRUN failed: {e}"))?;
+    match read_guest_frame(&mut s) {
+        Ok(Some((FRAME_OK, _))) => {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            Ok(s)
         }
+        other => Err(format!("guest did not acknowledge FRUN: {other:?}")),
     }
-    if String::from_utf8_lossy(&buf).trim() != "OK" {
-        return Err(format!(
-            "guest did not acknowledge RUN: {:?}",
-            String::from_utf8_lossy(&buf)
-        ));
-    }
-    let _ = s.set_nonblocking(true);
-    Ok(GuestSession::Legacy(s))
 }
 
-fn flush_build_log_file(build_log_file: &Path, log_pos: &mut u64) {
-    let Ok(mut f) = File::open(build_log_file) else {
-        return;
-    };
-    if f.seek(SeekFrom::Start(*log_pos)).is_err() {
-        return;
-    }
-    let mut buf = Vec::new();
-    if let Ok(n) = f.read_to_end(&mut buf) {
-        if n > 0 {
-            let mut out = io::stdout();
-            let _ = out.write_all(&buf);
-            let _ = out.flush();
-            *log_pos += n as u64;
+/// Forward the guest's build log to stdout until `DONE`. Returns its exit
+/// status, or `None` when the guest stopped, timed out or broke the protocol.
+fn forward_guest_frames(
+    mut stream: TcpStream,
+    ch_proc: &mut ManagedChild,
+    deadline: Instant,
+    debug: bool,
+) -> Option<i32> {
+    let fd = stream.as_raw_fd();
+    while Instant::now() < deadline && !sys::shutdown_requested() {
+        match sys::poll_readable(fd, 50) {
+            Ok(true) => match read_guest_frame(&mut stream) {
+                Ok(Some((FRAME_LOG, payload))) => {
+                    let mut out = io::stdout();
+                    let _ = out.write_all(&payload);
+                    let _ = out.flush();
+                }
+                Ok(Some((FRAME_STAGE, payload))) => {
+                    if debug {
+                        eprintln!(
+                            "orchard(ext): stage: {}",
+                            String::from_utf8_lossy(&payload).trim()
+                        );
+                    }
+                }
+                Ok(Some((FRAME_DONE, payload))) => {
+                    return String::from_utf8_lossy(&payload)
+                        .split_whitespace()
+                        .next()
+                        .and_then(|t| t.parse::<i32>().ok());
+                }
+                Ok(Some((FRAME_ERR, payload))) => {
+                    eprintln!(
+                        "orchard(ext): guest error: {}",
+                        String::from_utf8_lossy(&payload).trim()
+                    );
+                    return Some(1);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return None,
+            },
+            Ok(false) => {}
+            Err(_) => return None,
+        }
+        if !ch_proc.is_alive() {
+            return None;
         }
     }
+    None
+}
+
+/// Create a sparse, all-zero disk image of `bytes`, readable by the owner only.
+fn create_sparse_disk(path: &Path, bytes: u64) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .set_len(bytes)
+}
+
+/// The per-build files under `<topTmpDir>/.orchard` and the private socket
+/// directory, removed on drop.
+struct BuildFiles {
+    console_log: PathBuf,
+    disk_overlay: PathBuf,
+    stream_disk: PathBuf,
+    snap_view_dir: PathBuf,
+    sock_dir: PathBuf,
+}
+
+impl BuildFiles {
+    fn create(top_tmp: &Path) -> Result<Self, String> {
+        let ctrl_dir = top_tmp.join(".orchard");
+        fs::create_dir_all(&ctrl_dir)
+            .map_err(|e| format!("failed to create {}: {e}", ctrl_dir.display()))?;
+        let sock_dir = create_secure_temp_dir(None, "orchard-ext")
+            .map_err(|e| format!("failed to create private socket dir: {e}"))?;
+        let pid = sys::current_pid();
+        let files = Self {
+            console_log: ctrl_dir.join("console.log"),
+            disk_overlay: ctrl_dir.join(format!("disk-{pid}.raw")),
+            stream_disk: ctrl_dir.join(format!("stream-{pid}.raw")),
+            snap_view_dir: ctrl_dir.join(format!("snap-view-{pid}")),
+            sock_dir,
+        };
+        let _ = File::create(&files.console_log);
+        Ok(files)
+    }
+}
+
+impl Drop for BuildFiles {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.disk_overlay);
+        let _ = fs::remove_file(&self.stream_disk);
+        storage::make_writable_and_remove_all(&self.snap_view_dir);
+        storage::make_writable_and_remove_all(&self.sock_dir);
+    }
+}
+
+/// Start the build VM: restore the warm snapshot when `use_snapshot`, else
+/// cold boot; the stream disk is its second disk either way.
+fn start_build_vm(
+    cfg: &Config,
+    files: &BuildFiles,
+    passt_sock: &Path,
+    api_sock: &Path,
+    use_snapshot: bool,
+    debug: bool,
+) -> Result<ManagedChild, String> {
+    let snap_dir = &cfg.external_builder.snapshot_dir;
+    if use_snapshot {
+        storage::clone_disk_cow(&snap_dir.join("disk-snap.raw"), &files.disk_overlay)
+            .map_err(|e| format!("failed to clone snapshot disk: {e}"))?;
+        ch::create_snap_view(
+            snap_dir,
+            &files.snap_view_dir,
+            &files.disk_overlay,
+            Some(&files.stream_disk),
+            passt_sock,
+            &files.console_log,
+        )
+        .map_err(|e| format!("failed to create snap-view: {e}"))?;
+        let rmode = cfg.external_builder.restore_mode.resolve();
+        return vmm::start_cloud_hypervisor_restore(cfg, api_sock, &files.snap_view_dir, rmode, debug)
+            .map(|(p, _)| p);
+    }
+    let ctrl_dir = files.disk_overlay.parent().unwrap_or(Path::new("."));
+    let initrd_path = ch::prepare_combined_initrd_readonly(
+        &cfg.tools.guest_base_initrd,
+        &cfg.resolved_kc_path(),
+        &cfg.initrd_cache_dir(),
+        ctrl_dir,
+    )
+    .map_err(|e| format!("failed to prepare combined initrd: {e}"))?;
+    storage::clone_disk_cow(&cfg.resolved_disk_path(), &files.disk_overlay)
+        .map_err(|e| format!("failed to clone base disk: {e}"))?;
+    vmm::start_cloud_hypervisor_cold(
+        cfg,
+        &ChColdParams {
+            api_sock,
+            initrd_path: &initrd_path,
+            disk_path: &files.disk_overlay,
+            disk_is_qcow2: storage::is_qcow2(&files.disk_overlay),
+            second_disk: Some(&files.stream_disk),
+            passt_sock: Some(passt_sock),
+            tap_iface: None,
+            console_log: &files.console_log,
+            quiet_console: !debug,
+            debug,
+        },
+    )
 }
 
 /// Execute a single Nix `external-builders` v1 derivation build.
@@ -874,8 +960,7 @@ pub fn run_external_build(
         }
     };
 
-    let pid = sys::current_pid();
-    let job_id = format!("ext-{pid}");
+    let job_id = format!("ext-{}", sys::current_pid());
     let mut slot_guard = match SlotGuard::acquire(cfg, &job_id, &req.input_paths) {
         Ok(g) => g,
         Err(e) => {
@@ -885,48 +970,15 @@ pub fn run_external_build(
     };
 
     let t_start = Instant::now();
-    let top_tmp = fs::canonicalize(&req.top_tmp_dir)
-        .unwrap_or_else(|_| PathBuf::from(&req.top_tmp_dir));
-    let real_store = fs::canonicalize(&req.real_store_dir)
-        .unwrap_or_else(|_| PathBuf::from(&req.real_store_dir));
-
-    let ctrl_dir = top_tmp.join(".orchard");
-    if let Err(e) = fs::create_dir_all(&ctrl_dir) {
-        eprintln!("orchard(ext): failed to create {}: {e}", ctrl_dir.display());
-        return 1;
-    }
-
-    let exit_code_file = ctrl_dir.join("exit-code");
-    let started_file = ctrl_dir.join("started");
-    let build_log_file = ctrl_dir.join("build.log");
-    let run_sh_file = ctrl_dir.join("run.sh");
-    let console_log = ctrl_dir.join("console.log");
-    let exports_file = ctrl_dir.join("unfsd.exports");
-    let disk_overlay = ctrl_dir.join(format!("disk-{pid}.raw"));
-    let snap_view_dir = ctrl_dir.join(format!("snap-view-{pid}"));
-    let sock_dir = match create_secure_temp_dir(None, "orchard-ext") {
-        Ok(d) => d,
+    let files = match BuildFiles::create(Path::new(&req.top_tmp_dir)) {
+        Ok(f) => f,
         Err(e) => {
-            eprintln!("orchard(ext): failed to create private socket dir: {e}");
+            eprintln!("orchard(ext): {e}");
             return 1;
         }
     };
-    let passt_sock = sock_dir.join("p.sock");
-    let api_sock = sock_dir.join("a.sock");
-
-    for p in [&exit_code_file, &started_file, &build_log_file] {
-        let _ = fs::remove_file(p);
-    }
-
-    let run_sh = generate_run_script(&req, cfg.resources.cpus);
-    if let Err(e) = fs::write(&run_sh_file, run_sh) {
-        eprintln!("orchard(ext): failed to write run.sh: {e}");
-        storage::make_writable_and_remove_all(&sock_dir);
-        return 1;
-    }
-    let _ = fs::set_permissions(&run_sh_file, fs::Permissions::from_mode(0o755));
-    let _ = File::create(&build_log_file);
-    let _ = File::create(&console_log);
+    let passt_sock = files.sock_dir.join("p.sock");
+    let api_sock = files.sock_dir.join("a.sock");
 
     // Hold shared read-only flock on snapshot lock file across restore & VM lifetime
     // so a concurrent snapshot swap cannot unlink `memory-ranges` under an active
@@ -945,10 +997,7 @@ pub fn run_external_build(
                 }
                 (None, false)
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                storage::make_writable_and_remove_all(&sock_dir);
-                return 143;
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return 143,
             Err(e) => {
                 eprintln!(
                     "orchard(ext): warning: failed to lock {}: {e}; forcing cold boot",
@@ -962,67 +1011,42 @@ pub fn run_external_build(
     };
 
     let fp = cfg.snapshot_fingerprint();
-    let snap_meta = if cfg.lifecycle.snapshot_enable && snap_lock_ready {
-        let m = snapshot_is_valid(snap_dir, &fp);
-        if m.is_none() && debug {
-            eprintln!(
-                "orchard(ext): warm snapshot {} absent or stale; falling back to cold boot",
-                snap_dir.display()
-            );
-        }
-        m
+    let use_snapshot = cfg.lifecycle.snapshot_enable
+        && snap_lock_ready
+        && snapshot_is_valid(snap_dir, &fp).is_some();
+    if cfg.lifecycle.snapshot_enable && !use_snapshot && debug {
+        eprintln!(
+            "orchard(ext): warm snapshot {} absent or stale; falling back to cold boot",
+            snap_dir.display()
+        );
+    }
+    let mode_label = if use_snapshot {
+        "warm-snapshot"
     } else {
-        None
-    };
-    let use_snapshot = snap_meta.is_some();
-
-    let real_store_str = real_store.to_string_lossy().into_owned();
-    let top_tmp_str = top_tmp.to_string_lossy().into_owned();
-
-    let cleanup_files = || {
-        for p in [&disk_overlay, &exports_file] {
-            let _ = fs::remove_file(p);
-        }
-        if snap_view_dir.exists() {
-            storage::make_writable_and_remove_all(&snap_view_dir);
-        }
-        storage::make_writable_and_remove_all(&sock_dir);
+        "cold-boot"
     };
 
-    let exports = if real_store == top_tmp {
-        vec![real_store.clone()]
-    } else {
-        vec![real_store.clone(), top_tmp.clone()]
-    };
-
-    let fh_preload = snap_dir.join(FH_PRELOAD_FILE);
-    let unfsd_env: &[(&str, &Path)] = if use_snapshot && fh_preload.is_file() {
-        &[("UNFSD_FH_PRELOAD", &fh_preload)]
-    } else {
-        &[]
-    };
-    let _unfsd = match vmm::start_unfsd(
-        &cfg.tools.unfsd,
-        &exports_file,
-        &exports,
-        NFS_PORT,
-        MOUNT_PORT,
-        unfsd_env,
-        debug,
-    ) {
-        Ok(p) => p,
+    let nonce = match stream::new_nonce() {
+        Ok(n) => n,
         Err(e) => {
-            eprintln!("orchard(ext): {e}");
-            cleanup_files();
+            eprintln!("orchard(ext): cannot read a nonce from /dev/urandom: {e}");
             return 1;
         }
     };
+    let t_put = Instant::now();
+    let put_bytes = match put_build(cfg, &req, &files.stream_disk, &nonce) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("orchard(ext): {e}");
+            return 1;
+        }
+    };
+    let put_ms = t_put.elapsed().as_millis() as u64;
 
-    let _passt = match vmm::start_passt_external(&cfg.tools.passt, &passt_sock, CTRL_PORT, debug) {
+    let passt = match vmm::start_passt_external(&cfg.tools.passt, &passt_sock, CTRL_PORT, debug) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("orchard(ext): {e}");
-            cleanup_files();
             return 1;
         }
     };
@@ -1032,88 +1056,21 @@ pub fn run_external_build(
         let mut stdout = io::stdout();
         if let Err(e) = stdout.write_all(b"\x02\n").and_then(|_| stdout.flush()) {
             eprintln!("orchard(ext): failed to write Nix handshake: {e}");
-            cleanup_files();
             return 1;
         }
     }
 
     let t_prep_ms = t_start.elapsed().as_millis() as u64;
-
-    let mut ch_proc = if use_snapshot {
-        let disk_snap = snap_dir.join("disk-snap.raw");
-        if let Err(e) = storage::clone_disk_cow(&disk_snap, &disk_overlay) {
-            eprintln!("orchard(ext): failed to clone snapshot disk: {e}");
-            cleanup_files();
+    let mut ch_proc = match start_build_vm(cfg, &files, &passt_sock, &api_sock, use_snapshot, debug)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("orchard(ext): {e}");
             return 1;
-        }
-        if let Err(e) = ch::create_snap_view(
-            snap_dir,
-            &snap_view_dir,
-            &disk_overlay,
-            &passt_sock,
-            &console_log,
-        ) {
-            eprintln!("orchard(ext): failed to create snap-view: {e}");
-            cleanup_files();
-            return 1;
-        }
-        let rmode = cfg.external_builder.restore_mode.resolve();
-        match vmm::start_cloud_hypervisor_restore(cfg, &api_sock, &snap_view_dir, rmode, debug) {
-            Ok((p, _)) => p,
-            Err(e) => {
-                eprintln!("orchard(ext): {e}");
-                cleanup_files();
-                return 1;
-            }
-        }
-    } else {
-        let initrd_path = match ch::prepare_combined_initrd_readonly(
-            &cfg.tools.guest_base_initrd,
-            &cfg.resolved_kc_path(),
-            &cfg.initrd_cache_dir(),
-            &ctrl_dir,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("orchard(ext): failed to prepare combined initrd: {e}");
-                cleanup_files();
-                return 1;
-            }
-        };
-        if let Err(e) = storage::clone_disk_cow(&cfg.resolved_disk_path(), &disk_overlay) {
-            eprintln!("orchard(ext): failed to clone base disk: {e}");
-            cleanup_files();
-            return 1;
-        }
-        let disk_is_qcow2 = storage::is_qcow2(&disk_overlay);
-        match vmm::start_cloud_hypervisor_cold(
-            cfg,
-            &ChColdParams {
-                api_sock: &api_sock,
-                initrd_path: &initrd_path,
-                disk_path: &disk_overlay,
-                disk_is_qcow2,
-                extra_store_disk: None,
-                passt_sock: Some(&passt_sock),
-                tap_iface: None,
-                console_log: &console_log,
-                quiet_console: !debug,
-                debug,
-            },
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("orchard(ext): {e}");
-                cleanup_files();
-                return 1;
-            }
         }
     };
-
     if let Err(e) = vmm::wait_for_ch_running(&api_sock, &mut ch_proc, Duration::from_secs(15)) {
         eprintln!("orchard(ext): {e}");
-        drop(ch_proc);
-        cleanup_files();
         return 1;
     }
     let t_vm_running_ms = t_start.elapsed().as_millis() as u64;
@@ -1123,28 +1080,20 @@ pub fn run_external_build(
     } else {
         Duration::from_secs(cfg.lifecycle.boot_timeout_sec)
     };
-    let session = match trigger_guest_run(
-        CTRL_PORT,
-        &mut ch_proc,
-        &real_store_str,
-        &top_tmp_str,
-        run_timeout,
-    ) {
+    let session = match trigger_guest_run(CTRL_PORT, &mut ch_proc, &nonce, run_timeout) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("orchard(ext): {e}");
             drop(ch_proc);
-            let panicked = vmm::scan_console_panic(&console_log).is_some();
+            let panicked = vmm::scan_console_panic(&files.console_log).is_some();
             if debug || panicked {
-                vmm::dump_console_tail(&console_log, 60);
+                vmm::dump_console_tail(&files.console_log, 60);
             }
-            cleanup_partial_outputs(&req);
-            cleanup_files();
             slot_guard.report_and_release(
                 1,
                 t_vm_running_ms,
                 t_start.elapsed().as_millis() as u64,
-                if use_snapshot { "warm-snapshot" } else { "cold-boot" },
+                mode_label,
                 panicked,
             );
             return 1;
@@ -1152,179 +1101,53 @@ pub fn run_external_build(
     };
     let t_run_ok_ms = t_start.elapsed().as_millis() as u64;
 
-    let mut done_rc: Option<i32> = None;
-    let mut log_pos: u64 = 0;
     let deadline = Instant::now() + Duration::from_secs(cfg.external_builder.timeout_sec);
-    let protocol_label: &str;
+    let done_rc = forward_guest_frames(session, &mut ch_proc, deadline, debug);
 
-    match session {
-        GuestSession::Framed(mut stream) => {
-            protocol_label = "framed";
-            let fd = stream.as_raw_fd();
-            while Instant::now() < deadline {
-                if sys::shutdown_requested() {
-                    break;
-                }
-                match sys::poll_readable(fd, 50) {
-                    Ok(true) => match read_guest_frame(&mut stream) {
-                        Ok(Some((FRAME_LOG, payload))) => {
-                            let mut out = io::stdout();
-                            let _ = out.write_all(&payload);
-                            let _ = out.flush();
-                        }
-                        Ok(Some((FRAME_STAGE, payload))) => {
-                            if debug {
-                                eprintln!(
-                                    "orchard(ext): stage: {}",
-                                    String::from_utf8_lossy(&payload).trim()
-                                );
-                            }
-                        }
-                        Ok(Some((FRAME_DONE, payload))) => {
-                            let txt = String::from_utf8_lossy(&payload);
-                            done_rc = txt
-                                .split_whitespace()
-                                .next()
-                                .and_then(|t| t.parse::<i32>().ok());
-                            break;
-                        }
-                        Ok(Some((FRAME_ERR, payload))) => {
-                            eprintln!(
-                                "orchard(ext): guest error: {}",
-                                String::from_utf8_lossy(&payload).trim()
-                            );
-                            done_rc = Some(1);
-                            break;
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) | Err(_) => break,
-                    },
-                    Ok(false) => {}
-                    Err(_) => break,
-                }
-                if !ch_proc.is_alive() {
-                    break;
-                }
-            }
-        }
-        GuestSession::Legacy(mut stream) => {
-            protocol_label = "legacy";
-            let fd = stream.as_raw_fd();
-            let mut ctl_buf = Vec::with_capacity(256);
-            let mut tmp = [0u8; 512];
-            while Instant::now() < deadline {
-                if sys::shutdown_requested() {
-                    break;
-                }
-                flush_build_log_file(&build_log_file, &mut log_pos);
-                if matches!(sys::poll_readable(fd, 50), Ok(true)) {
-                    match stream.read(&mut tmp) {
-                        Ok(0) => {
-                            flush_build_log_file(&build_log_file, &mut log_pos);
-                            break;
-                        }
-                        Ok(n) => {
-                            ctl_buf.extend_from_slice(&tmp[..n]);
-                            if let Some(pos) = ctl_buf.iter().position(|&b| b == b'\n') {
-                                let line = String::from_utf8_lossy(&ctl_buf[..pos])
-                                    .trim()
-                                    .to_string();
-                                if let Some(rest) = line.strip_prefix("DONE ") {
-                                    done_rc = rest
-                                        .split_whitespace()
-                                        .next()
-                                        .and_then(|t| t.parse::<i32>().ok());
-                                }
-                                flush_build_log_file(&build_log_file, &mut log_pos);
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(_) => break,
-                    }
-                }
-                if exit_code_file.is_file() {
-                    thread::sleep(Duration::from_millis(80));
-                    flush_build_log_file(&build_log_file, &mut log_pos);
-                    break;
-                }
-                if !ch_proc.is_alive() {
-                    flush_build_log_file(&build_log_file, &mut log_pos);
-                    break;
-                }
-            }
-        }
-    }
-
-    // Tear down VM & helpers explicitly before inspecting final exit status
+    // The stream disk is read only once the VM and passt are gone.
     drop(ch_proc);
-    drop(_passt);
-    drop(_unfsd);
-    if protocol_label == "legacy" {
-        flush_build_log_file(&build_log_file, &mut log_pos);
-    }
+    drop(passt);
 
-    let panic_lines = vmm::scan_console_panic(&console_log);
+    let panic_lines = vmm::scan_console_panic(&files.console_log);
     let panicked = panic_lines.is_some();
-    let total_ms = t_start.elapsed().as_millis() as u64;
-    let mode_label = if use_snapshot {
-        "warm-snapshot"
-    } else {
-        "cold-boot"
-    };
 
     if sys::shutdown_requested() {
-        cleanup_partial_outputs(&req);
-        cleanup_files();
+        let total_ms = t_start.elapsed().as_millis() as u64;
         slot_guard.report_and_release(143, t_run_ok_ms, total_ms, mode_label, panicked);
         return 143;
     }
 
-    let final_rc = if let Some(rc) = done_rc {
-        Some(rc)
-    } else if exit_code_file.is_file() {
-        fs::read_to_string(&exit_code_file)
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-    } else {
-        None
+    let t_install = Instant::now();
+    let installed = match done_rc {
+        Some(0) => get_build(cfg, &req, &files.stream_disk, &nonce).map(Some),
+        _ => Ok(None),
     };
+    let install_ms = t_install.elapsed().as_millis() as u64;
+    let total_ms = t_start.elapsed().as_millis() as u64;
 
-    if let Some(tf) = timing_file {
-        let timing = JsonValue::object([
-            ("mode", JsonValue::from(mode_label)),
-            ("protocol", JsonValue::from(protocol_label)),
-            ("prep_ms", JsonValue::from(t_prep_ms)),
-            ("vm_running_ms", JsonValue::from(t_vm_running_ms)),
-            ("run_ok_ms", JsonValue::from(t_run_ok_ms)),
-            ("total_ms", JsonValue::from(total_ms)),
-            ("rc", JsonValue::from(final_rc.unwrap_or(-1))),
-            ("panicked", JsonValue::from(panicked)),
-        ]);
-        let _ = fs::write(tf, timing.to_string_pretty() + "\n");
-    }
-
-    let exit_status = match final_rc {
-        Some(0) => 0,
-        Some(rc) => {
-            cleanup_partial_outputs(&req);
+    let exit_status = match (&done_rc, &installed) {
+        (Some(0), Ok(_)) => 0,
+        (Some(0), Err(e)) => {
+            eprintln!("orchard(ext): installing the outputs failed: {e}");
+            1
+        }
+        (Some(rc), _) => {
             if let Some(lines) = &panic_lines {
                 eprintln!("orchard(ext): XNU kernel panic detected in guest console:");
                 for l in lines {
                     eprintln!("  {l}");
                 }
             }
-            if (1..=255).contains(&rc) { rc } else { 1 }
+            if (1..=255).contains(rc) { *rc } else { 1 }
         }
-        None => {
-            cleanup_partial_outputs(&req);
+        (None, _) => {
             if let Some(lines) = &panic_lines {
                 eprintln!("orchard(ext): XNU kernel panic detected in guest console:");
                 for l in lines {
                     eprintln!("  {l}");
                 }
             } else if debug {
-                vmm::dump_console_tail(&console_log, 40);
+                vmm::dump_console_tail(&files.console_log, 40);
             }
             eprintln!(
                 "orchard(ext): guest stopped without reporting exit code (boot/mount failure or timeout)"
@@ -1333,7 +1156,27 @@ pub fn run_external_build(
         }
     };
 
-    cleanup_files();
+    if let Some(tf) = timing_file {
+        let out_bytes = match &installed {
+            Ok(Some(i)) => i.nar_bytes,
+            _ => 0,
+        };
+        let timing = JsonValue::object([
+            ("mode", JsonValue::from(mode_label)),
+            ("prep_ms", JsonValue::from(t_prep_ms)),
+            ("put_bytes", JsonValue::from(put_bytes)),
+            ("put_ms", JsonValue::from(put_ms)),
+            ("vm_running_ms", JsonValue::from(t_vm_running_ms)),
+            ("run_ok_ms", JsonValue::from(t_run_ok_ms)),
+            ("out_bytes", JsonValue::from(out_bytes)),
+            ("install_ms", JsonValue::from(install_ms)),
+            ("total_ms", JsonValue::from(total_ms)),
+            ("rc", JsonValue::from(done_rc.unwrap_or(-1))),
+            ("panicked", JsonValue::from(panicked)),
+        ]);
+        let _ = fs::write(tf, timing.to_string_pretty() + "\n");
+    }
+
     slot_guard.report_and_release(exit_status, t_run_ok_ms, total_ms, mode_label, panicked);
     exit_status
 }
@@ -1341,12 +1184,8 @@ pub fn run_external_build(
 /// Capture a warm Cloud Hypervisor snapshot for `external-builder` mode using
 /// native HTTP API (`vm.pause` + `vm.snapshot`) and atomic directory replacement
 /// guarded by an exclusive `flock`.
-pub fn capture_external_snapshot(
-    cfg: &Config,
-    prewarm_path: Option<&str>,
-    debug: bool,
-) -> Result<JsonValue, String> {
-    capture_external_snapshot_with_swap_hook(cfg, prewarm_path, debug, || ())
+pub fn capture_external_snapshot(cfg: &Config, debug: bool) -> Result<JsonValue, String> {
+    capture_external_snapshot_with_swap_hook(cfg, debug, || ())
 }
 
 /// Variant of `capture_external_snapshot` allowing `orchard daemon` to pause new
@@ -1354,7 +1193,6 @@ pub fn capture_external_snapshot(
 /// so active builds drain cleanly without starving `LOCK_EX`.
 pub fn capture_external_snapshot_with_swap_hook<G, F>(
     cfg: &Config,
-    prewarm_path: Option<&str>,
     debug: bool,
     on_before_swap: F,
 ) -> Result<JsonValue, String>
@@ -1380,6 +1218,9 @@ where
     // and disk-snap.raw) so ZFS/Btrfs FICLONE reflinks stay instant and /run tmpfs
     // is never filled with a multi-GiB disk image.
     let disk_overlay = tmp_snap.join(".disk-capture.raw");
+    // All zeroes: the snapshot's second disk, which every build replaces
+    // with its own stream disk.
+    let stream_placeholder = tmp_snap.join(".stream-capture.raw");
     let console_log = work_dir.join("console.log");
     let passt_sock = work_dir.join("p.sock");
     let api_sock = work_dir.join("a.sock");
@@ -1396,28 +1237,13 @@ where
         storage::clone_disk_cow(&cfg.resolved_disk_path(), &disk_overlay)
             .map_err(|e| format!("failed to clone base disk: {e}"))?;
         let disk_is_qcow2 = storage::is_qcow2(&disk_overlay);
+        create_sparse_disk(&stream_placeholder, cfg.external_builder.stream_disk_mib * MIB)
+            .map_err(|e| format!("failed to create the stream disk placeholder: {e}"))?;
 
         let ctrl_port = sys::pick_free_tcp_port()
             .map_err(|e| format!("failed to allocate control port: {e}"))?;
         let _passt = vmm::start_passt_external(&cfg.tools.passt, &passt_sock, ctrl_port, debug)?;
 
-        // Builds mount the canonical real store, and the guest keeps a mount
-        // only if the spec matches, so the capture pre-mounts that same export.
-        // It is always the host store: the pre-warm's signature check looks the
-        // roots up there, so the guest must execute exactly those files.
-        let real_ws = fs::canonicalize(prewarm::STORE_DIR)
-            .map_err(|e| format!("{} not accessible: {e}", prewarm::STORE_DIR))?;
-        let fh_record = work_dir.join("fh.record");
-        let _unfsd = vmm::start_unfsd(
-            &cfg.tools.unfsd,
-            &work_dir.join("warm.exports"),
-            std::slice::from_ref(&real_ws),
-            NFS_PORT,
-            MOUNT_PORT,
-            &[("UNFSD_FH_RECORD", &fh_record)],
-            debug,
-        )?;
-        let real_ws_str = real_ws.to_string_lossy().into_owned();
         let (roots, roots_err) = match prewarm_roots(cfg) {
             Ok(r) => (r, None),
             Err(e) => (Vec::new(), Some(format!("pre-warm set: {e}"))),
@@ -1430,7 +1256,7 @@ where
                 initrd_path: &initrd_path,
                 disk_path: &disk_overlay,
                 disk_is_qcow2,
-                extra_store_disk: None,
+                second_disk: Some(&stream_placeholder),
                 passt_sock: Some(&passt_sock),
                 tap_iface: None,
                 console_log: &console_log,
@@ -1440,23 +1266,19 @@ where
         )?;
 
         eprintln!("orchard(snap): booting macOS VM to capture external-builder warm snapshot...");
-        let framed = wait_for_guest_ping(
+        wait_for_guest_ping(
             ctrl_port,
             &mut ch_proc,
             Duration::from_secs(cfg.lifecycle.boot_timeout_sec.max(90)),
         )?;
         let ready_ms = t0.elapsed().as_millis() as u64;
         eprintln!(
-            "orchard(snap): guest orchard-ext-ctl ready in {:.2}s (protocol={})",
-            ready_ms as f64 / 1000.0,
-            if framed { "framed" } else { "legacy" }
+            "orchard(snap): guest orchard-ext-ctl ready in {:.2}s",
+            ready_ms as f64 / 1000.0
         );
 
         let warm = guest_warm_store(
             ctrl_port,
-            framed,
-            &real_ws_str,
-            prewarm_path,
             cfg.resources.cpus,
             &roots,
             debug,
@@ -1469,12 +1291,10 @@ where
         if let Some(e) = &prewarm_meta.error {
             eprintln!("orchard(snap): WARN: dyld pre-warm degraded, snapshot kept: {e}");
         }
-        // Final sync PING after warm mount
-        let _ = wait_for_guest_ping(ctrl_port, &mut ch_proc, Duration::from_secs(5))?;
-        eprintln!(
-            "orchard(snap): pre-mounted /nix/store ({real_ws_str}), pre-warm roots={}",
-            warm.roots
-        );
+        // The agent serves one connection at a time: answering again proves
+        // the FWARM/FCHECK children are gone before the snapshot.
+        wait_for_guest_ping(ctrl_port, &mut ch_proc, Duration::from_secs(5))?;
+        eprintln!("orchard(snap): pre-warm roots={}", warm.roots);
 
         thread::sleep(Duration::from_millis(50));
         ch::vm_pause(&api_sock).map_err(|e| format!("vm.pause failed: {e}"))?;
@@ -1482,12 +1302,6 @@ where
         ch::vm_snapshot(&api_sock, &dest_url).map_err(|e| format!("vm.snapshot failed: {e}"))?;
         make_snapshot_group_readable(&tmp_snap)
             .map_err(|e| format!("failed to make snapshot group-readable: {e}"))?;
-        if fh_record.is_file() {
-            let dst = tmp_snap.join(FH_PRELOAD_FILE);
-            fs::copy(&fh_record, &dst)
-                .and_then(|_| fs::set_permissions(&dst, fs::Permissions::from_mode(0o640)))
-                .map_err(|e| format!("failed to save NFS handle preload: {e}"))?;
-        }
 
         let disk_snap = tmp_snap.join("disk-snap.raw");
         let clone_method = storage::clone_disk_cow(&disk_overlay, &disk_snap)
@@ -1505,8 +1319,8 @@ where
         // Shut down capture VM & helpers and remove temporary capture disk before swap
         drop(ch_proc);
         drop(_passt);
-        drop(_unfsd);
         let _ = fs::remove_file(&disk_overlay);
+        let _ = fs::remove_file(&stream_placeholder);
 
         // Coordinate with daemon coordinator (if running) so new acquire_slot calls
         // pause briefly while active builds drain, preventing LOCK_EX starvation.
@@ -1671,8 +1485,8 @@ mod tests {
         let mut sleeper = Command::new("sleep");
         sleeper.arg("30");
         let mut ch = ManagedChild::spawn(sleeper, "fake-ch").unwrap();
-        let res = trigger_guest_run(port, &mut ch, "/s", "/c", Duration::from_secs(20));
-        assert!(matches!(res, Ok(GuestSession::Framed(_))), "handshake failed: {:?}", res.err());
+        let res = trigger_guest_run(port, &mut ch, &[0x5a; 16], Duration::from_secs(20));
+        assert!(res.is_ok(), "handshake failed: {:?}", res.err());
         guest.join().unwrap();
     }
 
@@ -1704,6 +1518,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_fixed_output_derivations() {
+        let fod = r#"{
+          "version": 1, "system": "aarch64-darwin", "builder": "/bin/sh", "args": [],
+          "env": {"NIX_OUTPUT_CHECKED": "1", "out": "/nix/store/bbbb-out"},
+          "inputPaths": [], "outputs": {"out": "/nix/store/bbbb-out"},
+          "storeDir": "/nix/store", "realStoreDir": "/nix/store",
+          "tmpDir": "/tmp/nix-build/build", "topTmpDir": "/tmp/nix-build"
+        }"#;
+        let err = BuildRequest::from_json_str(fod).unwrap_err();
+        assert!(err.contains("fixed-output"), "{err}");
+        let normal = fod.replace("NIX_OUTPUT_CHECKED", "NOT_CHECKED");
+        assert!(BuildRequest::from_json_str(&normal).is_ok());
+    }
+
+    #[test]
     fn rejects_wrong_system_or_version() {
         let bad = r#"{"version": 2, "system": "aarch64-darwin"}"#;
         assert!(BuildRequest::from_json_str(bad).is_err());
@@ -1728,23 +1557,7 @@ mod tests {
             conn.write_all(&[FRAME_PONG, 0, 0, 0, 0]).unwrap();
             conn.flush().unwrap();
         });
-        assert_eq!(try_framed_ping(port, Duration::from_secs(2)), Ok(true));
-        srv.join().unwrap();
-    }
-
-    #[test]
-    fn framed_ping_detects_legacy_text_guest() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv = thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 64];
-            let _ = conn.read(&mut buf);
-            // Simulate legacy text orchard-ext-ctl replying with ASCII
-            conn.write_all(b"ERR unknown command\n").unwrap();
-            conn.flush().unwrap();
-        });
-        assert_eq!(try_framed_ping(port, Duration::from_secs(2)), Ok(false));
+        assert!(try_framed_ping(port, Duration::from_secs(2)));
         srv.join().unwrap();
     }
 }

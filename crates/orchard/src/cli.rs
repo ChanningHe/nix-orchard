@@ -6,6 +6,7 @@ use crate::external_builder;
 use crate::fetch;
 use crate::json::JsonValue;
 use crate::rpc;
+use crate::stream;
 use crate::sys;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -29,13 +30,16 @@ COMMANDS:
   daemon                                      Run unified nix-orchard daemon
   external-build <build.json> [--timing-file <path>] [--debug]
                                               Execute a Nix 2.32+ external-builder request
+  stream-put <build.json> <stream-file> <nonce-hex>
+                                              Write a build's PUT stream disk (the build path's step)
+  stream-get <build.json> <stream-file> <nonce-hex>
+                                              Verify an OUT stream disk and install the outputs
   status [--json]                             Show mode-aware service, VM & snapshot status
   doctor [--json]                             Run host KVM, reflink, snapshot & Nix diagnostics
-  snapshot [--prewarm-path <path>] [--debug] [--force-standalone]
+  snapshot [--debug] [--force-standalone]
                                               Capture/refresh Cloud Hypervisor warm snapshot;
-                                              external-builder: pre-mounts /nix/store and
-                                              pre-warms dyld closures for the trusted
-                                              paths recent builds used
+                                              external-builder: pre-warms dyld closures for
+                                              the trusted paths recent builds used
   sleep [--force]                             Tear down idle ephemeral VM (ssh-ng mode)
   test [attr]                                 Run aarch64-darwin build test (mode-aware)
   ssh [args...]                               Open SSH session to hosted macOS (ssh-ng mode)
@@ -145,6 +149,7 @@ pub fn run(args: Vec<String>) -> i32 {
     match cmd.as_str() {
         "daemon" => daemon::run_daemon(cfg),
         "external-build" => cmd_external_build(&cfg, &cmd_args),
+        "stream-put" | "stream-get" => cmd_stream(&cfg, &cmd, &cmd_args),
         "status" => cmd_status(&cfg, json_output),
         "doctor" => cmd_doctor(&cfg, json_output),
         "snapshot" | "warm-snapshot" => cmd_snapshot(&cfg, &cmd_args, json_output),
@@ -160,6 +165,32 @@ pub fn run(args: Vec<String>) -> i32 {
             eprintln!("orchard: unknown command '{other}'");
             print_usage();
             2
+        }
+    }
+}
+
+/// `stream-put` and `stream-get`: the build path's two stream steps on their own.
+fn cmd_stream(cfg: &Config, cmd: &str, args: &[String]) -> i32 {
+    let [build_json, stream_file, nonce] = args else {
+        eprintln!("usage: orchard {cmd} <build.json> <stream-file> <nonce-hex>");
+        return 2;
+    };
+    let res = stream::parse_nonce(nonce).and_then(|nonce| {
+        let raw = fs::read_to_string(build_json)
+            .map_err(|e| format!("failed to read {build_json}: {e}"))?;
+        let req = external_builder::BuildRequest::from_json_str(&raw)?;
+        let stream_file = Path::new(stream_file);
+        if cmd == "stream-put" {
+            external_builder::put_build(cfg, &req, stream_file, &nonce).map(drop)
+        } else {
+            external_builder::get_build(cfg, &req, stream_file, &nonce).map(drop)
+        }
+    });
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("orchard {cmd}: {e}");
+            1
         }
     }
 }
@@ -756,17 +787,12 @@ fn cmd_snapshot(cfg: &Config, args: &[String], as_json: bool) -> i32 {
         return 1;
     }
 
-    let mut prewarm_path: Option<String> = None;
     let mut debug = false;
     let mut force_standalone = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--prewarm-path" if i + 1 < args.len() => {
-                prewarm_path = Some(args[i + 1].clone());
-                i += 2;
-            }
             "--debug" => {
                 debug = true;
                 i += 1;
@@ -786,7 +812,6 @@ fn cmd_snapshot(cfg: &Config, args: &[String], as_json: bool) -> i32 {
     // state_dir are written with the daemon's UID and coordinated with active builds.
     let req = JsonValue::object([
         ("op", JsonValue::from("snapshot")),
-        ("prewarm_path", JsonValue::from(prewarm_path.as_deref())),
         ("debug", JsonValue::from(debug)),
     ]);
     match rpc::rpc_call(&cfg.control_socket, &req, Duration::from_secs(900)) {
@@ -816,7 +841,7 @@ fn cmd_snapshot(cfg: &Config, args: &[String], as_json: bool) -> i32 {
 
     match cfg.mode {
         Mode::ExternalBuilder => {
-            match external_builder::capture_external_snapshot(cfg, prewarm_path.as_deref(), debug) {
+            match external_builder::capture_external_snapshot(cfg, debug) {
                 Ok(data) => {
                     if as_json {
                         println!("{}", data.to_string_pretty());

@@ -44,6 +44,8 @@ Used when `mode = "external-builder"` and `diskImage = null`:
 | `provisioning.ipswPath` | string \| null | `null` | Local `.ipsw` or extracted `RestoreRamDisk` `.dmg`/`.raw` file for offline provisioning |
 | `provisioning.ramdiskSha256` | string \| null | `null` | Optional SHA-256 checksum (hex or Nix SRI) verified on the extracted `RestoreRamDisk` |
 | `provisioning.imageSizeMiB` | positive int | `10240` | Size (MiB) of the auto-provisioned thin HFS+ disk image |
+| `provisioning.storeImageMiB` | positive int | `32768` | Size (MiB) of the sparse HFSX store image partition (`disk0s2`) |
+| `provisioning.scratchMiB` | positive int | `65536` | Size (MiB) of the sparse HFSX scratch partition (`disk0s3`) that receives build outputs |
 | `provisioning.nopac` | `"auto"` \| `"always"` \| `"never"` | `"auto"` | Whether to run `rewrite-macho-tree` (`"auto"` checks `/proc/cpuinfo` for `paca`) |
 
 ## `external-builder` Options (`mode = "external-builder"`)
@@ -54,6 +56,7 @@ Used when `mode = "external-builder"` and `diskImage = null`:
 | `externalBuilder.maxConcurrentVms` | positive int | `2` | Maximum concurrent per-derivation macOS VMs |
 | `externalBuilder.timeoutSeconds` | positive int | `3600` | Per-derivation build timeout |
 | `externalBuilder.restoreMode` | `"auto"` \| `"copy"` \| `"ondemand"` | `"auto"` | Cloud Hypervisor snapshot memory restore strategy |
+| `externalBuilder.streamDiskMiB` | positive int | `65536` | Size (MiB) of the sparse per-build stream disk; bounds the inputs sent to and the outputs returned from the guest |
 
 ## Lifecycle & Warm Snapshots (`lifecycle.*`)
 

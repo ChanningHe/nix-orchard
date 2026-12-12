@@ -1,17 +1,17 @@
-//! Managed VMM and helper subprocess wrappers (`passt`, `unfsd`, `cloud-hypervisor`,
+//! Managed VMM and helper subprocess wrappers (`passt`, `cloud-hypervisor`,
 //! `qemu`) with `PR_SET_PDEATHSIG` + process-group RAII teardown and XNU serial
 //! console panic scanning.
 
 use crate::ch;
-use crate::config::{Config, NetMode, StorageMode};
+use crate::config::{Config, Mode, NetMode, StorageMode};
 use crate::storage;
 use crate::sys;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::TcpStream;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -147,26 +147,6 @@ pub fn wait_for_unix_socket(
     ))
 }
 
-pub fn wait_for_tcp_port(
-    port: u16,
-    proc: &mut ManagedChild,
-    label: &str,
-    timeout: Duration,
-) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    while Instant::now() < deadline {
-        if let Ok(Some(st)) = proc.try_wait() {
-            return Err(format!("{label} exited early with {st}"));
-        }
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    Err(format!("timed out waiting for {label} on 127.0.0.1:{port}"))
-}
-
 pub fn wait_for_ch_running(
     api_sock: &Path,
     ch_proc: &mut ManagedChild,
@@ -185,62 +165,32 @@ pub fn wait_for_ch_running(
     Err("timed out waiting for Cloud Hypervisor VM to reach Running state".into())
 }
 
-/// Start unprivileged `unfs3` (`unfsd`) on loopback NFS/MOUNT ports.
-pub fn start_unfsd(
-    unfsd_bin: &str,
-    exports_path: &Path,
-    exports: &[PathBuf],
-    nfs_port: u16,
-    mount_port: u16,
-    env: &[(&str, &Path)],
-    debug: bool,
-) -> Result<ManagedChild, String> {
-    if let Some(parent) = exports_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut exp_text = String::new();
-    for exp in exports {
-        exp_text.push_str(&format!(
-            "\"{}\" 127.0.0.1(rw,insecure,no_root_squash)\n",
-            exp.display()
-        ));
-    }
-    fs::write(exports_path, exp_text)
-        .map_err(|e| format!("failed to write {}: {e}", exports_path.display()))?;
-
-    let mut cmd = Command::new(unfsd_bin);
-    cmd.args(["-u", "-d", "-e"])
-        .arg(exports_path)
-        .args([
-            "-n",
-            &nfs_port.to_string(),
-            "-m",
-            &mount_port.to_string(),
-            "-t",
-            "-p",
-            "-s",
-            "-l",
-            "127.0.0.1",
-        ])
-        .envs(env.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(if debug { Stdio::inherit() } else { Stdio::null() });
-
-    let mut proc = ManagedChild::spawn(cmd, "unfsd")
-        .map_err(|e| format!("failed to start {unfsd_bin}: {e}"))?;
-    wait_for_tcp_port(nfs_port, &mut proc, "unfsd(nfs)", Duration::from_secs(5))?;
-    wait_for_tcp_port(mount_port, &mut proc, "unfsd(mount)", Duration::from_secs(5))?;
-    Ok(proc)
-}
-
-/// Start `passt --vhost-user` with verified `passt-2026` flags for external-builder mode
-/// (deterministic static IPv4 `10.77.0.2/24`, gw `10.77.0.1`, loopback mapping, control port forward).
+/// Arguments of `passt --vhost-user` for external-builder mode (deterministic
+/// static IPv4 `10.77.0.2/24`, gw `10.77.0.1`, control port forward).
 ///
+/// passt maps the gateway address to the host's loopback unless told not to;
+/// `--no-map-gw` leaves the guest no route to the host but the control port.
 /// `-i lo` names a template interface. Without one, as in a build's private
 /// namespace that has only `lo`, passt enters local mode and replaces the `-a`
 /// guest address with `169.254.2.1`, so inbound control connections never reach
 /// a cold-booted guest.
+fn passt_external_args(sock_path: &Path, ctrl_port: u16, debug: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["--vhost-user", "-f", "-s"].map(OsString::from).to_vec();
+    args.push(sock_path.into());
+    for a in [
+        "-4", "-i", "lo", "-a", "10.77.0.2", "-n", "24", "-g", "10.77.0.1", "--no-map-gw",
+        "--no-dhcp", "--no-dhcpv6", "--no-ndp", "--no-ra", "-t",
+    ] {
+        args.push(a.into());
+    }
+    args.push(format!("127.0.0.1/{ctrl_port}:7777").into());
+    if !debug {
+        args.push("-q".into());
+    }
+    args
+}
+
+/// Start `passt --vhost-user` for external-builder mode (see `passt_external_args`).
 pub fn start_passt_external(
     passt_bin: &str,
     sock_path: &Path,
@@ -249,33 +199,10 @@ pub fn start_passt_external(
 ) -> Result<ManagedChild, String> {
     let _ = fs::remove_file(sock_path);
     let mut cmd = Command::new(passt_bin);
-    cmd.args(["--vhost-user", "-f", "-s"])
-        .arg(sock_path)
-        .args([
-            "-4",
-            "-i",
-            "lo",
-            "-a",
-            "10.77.0.2",
-            "-n",
-            "24",
-            "-g",
-            "10.77.0.1",
-            "--map-host-loopback",
-            "10.77.0.1",
-            "--no-dhcp",
-            "--no-dhcpv6",
-            "--no-ndp",
-            "--no-ra",
-            "-t",
-            &format!("127.0.0.1/{ctrl_port}:7777"),
-        ])
+    cmd.args(passt_external_args(sock_path, ctrl_port, debug))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(if debug { Stdio::inherit() } else { Stdio::null() });
-    if !debug {
-        cmd.arg("-q");
-    }
 
     let mut proc = ManagedChild::spawn(cmd, "passt")
         .map_err(|e| format!("failed to start {passt_bin}: {e}"))?;
@@ -391,9 +318,15 @@ pub fn build_guest_cmdline(cfg: &Config, quiet_console: bool) -> Result<String, 
     } else {
         "loglevel=7"
     };
+    // The external builder's /dev/vdb is the stream disk; ssh-ng's is its store disk.
+    let stream_part = if cfg.mode == Mode::ExternalBuilder {
+        "orchard.stream=1 "
+    } else {
+        ""
+    };
     // Pass orchard.* parameters on kernel cmdline matching image/mk-guest-initrd.nix
     Ok(format!(
-        "console=ttyAMA0 {cma_arg} ipv6.disable=1 rdinit=/init {log_part} orchard.fki_mb={} orchard.xnu_mb={} orchard.xnu_cpus={} orchard.root_uuid={} orchard.quiet={} {bootargs_param}",
+        "console=ttyAMA0 {cma_arg} ipv6.disable=1 rdinit=/init {log_part} orchard.fki_mb={} orchard.xnu_mb={} orchard.xnu_cpus={} orchard.root_uuid={} orchard.quiet={} {stream_part}{bootargs_param}",
         cfg.resources.fki_reserve_mib,
         cfg.resources.xnu_ram_mib,
         cfg.resources.cpus,
@@ -407,7 +340,8 @@ pub struct ChColdParams<'a> {
     pub initrd_path: &'a Path,
     pub disk_path: &'a Path,
     pub disk_is_qcow2: bool,
-    pub extra_store_disk: Option<&'a Path>,
+    /// `/dev/vdb`: the ssh-ng store disk, or the external builder's stream disk.
+    pub second_disk: Option<&'a Path>,
     pub passt_sock: Option<&'a Path>,
     pub tap_iface: Option<&'a str>,
     pub console_log: &'a Path,
@@ -470,7 +404,7 @@ pub fn start_cloud_hypervisor_cold(
         &disk_spec,
     ]);
 
-    if let Some(extra) = params.extra_store_disk {
+    if let Some(extra) = params.second_disk {
         cmd.args([
             "--disk",
             &format!("path={},image_type=raw,sparse=on,num_queues=4", extra.display()),
@@ -742,6 +676,14 @@ mod tests {
     }
 
     #[test]
+    fn external_passt_gives_the_guest_no_route_to_host_loopback() {
+        for debug in [false, true] {
+            let args = passt_external_args(Path::new("/s/p.sock"), 17777, debug);
+            assert!(args.iter().any(|a| a == "--no-map-gw"), "{args:?}");
+        }
+    }
+
+    #[test]
     fn builds_cmdline_matching_guest_initrd_contract() {
         let cfg = Config::from_json_str(
             r#"{
@@ -767,7 +709,7 @@ mod tests {
         let quiet_cmd = build_guest_cmdline(&cfg, true).unwrap();
         assert_eq!(
             quiet_cmd,
-            "console=ttyAMA0 cma=4608M@4G ipv6.disable=1 rdinit=/init quiet loglevel=4 orchard.fki_mb=4096 orchard.xnu_mb=3584 orchard.xnu_cpus=4 orchard.root_uuid=11111111-2222-3333-4444-555555555555 orchard.quiet=1 orchard.bootargs=amfi_get_out_of_my_way=1+cs_enforcement_disable=1+lp-sip0=2050"
+            "console=ttyAMA0 cma=4608M@4G ipv6.disable=1 rdinit=/init quiet loglevel=4 orchard.fki_mb=4096 orchard.xnu_mb=3584 orchard.xnu_cpus=4 orchard.root_uuid=11111111-2222-3333-4444-555555555555 orchard.quiet=1 orchard.stream=1 orchard.bootargs=amfi_get_out_of_my_way=1+cs_enforcement_disable=1+lp-sip0=2050"
         );
 
         let debug_cmd = build_guest_cmdline(&cfg, false).unwrap();
@@ -780,6 +722,11 @@ mod tests {
         assert!(debug_cmd.contains(
             "orchard.bootargs=amfi_get_out_of_my_way=1+cs_enforcement_disable=1+lp-sip0=2050"
         ));
+
+        // ssh-ng's /dev/vdb is the store disk, never a stream disk.
+        let mut cfg_ssh = cfg.clone();
+        cfg_ssh.mode = Mode::SshNg;
+        assert!(!build_guest_cmdline(&cfg_ssh, true).unwrap().contains("orchard.stream"));
 
         // boot_args containing '+' or '"' must fall back to orchard.bootargs_b64=
         let mut cfg_special = cfg;

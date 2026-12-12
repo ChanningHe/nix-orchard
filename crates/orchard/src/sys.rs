@@ -100,6 +100,14 @@ extern "C" {
     fn unshare(flags: c_int) -> c_int;
     fn getuid() -> u32;
     fn getgid() -> u32;
+    fn umask(mask: u32) -> u32;
+    fn renameat2(
+        olddirfd: c_int,
+        oldpath: *const c_char,
+        newdirfd: c_int,
+        newpath: *const c_char,
+        flags: u32,
+    ) -> c_int;
 }
 
 const CLONE_NEWUSER: c_int = 0x1000_0000;
@@ -286,6 +294,36 @@ pub fn configure_child_isolation(cmd: &mut Command, new_session: bool) {
     }
 }
 
+/// Run the child with umask `mask`.
+pub fn set_child_umask(cmd: &mut Command, mask: u32) {
+    unsafe {
+        cmd.pre_exec(move || {
+            umask(mask);
+            Ok(())
+        });
+    }
+}
+
+/// `renameat2(RENAME_NOREPLACE)`: move `name` from directory `from` to
+/// directory `to`, failing with `EEXIST` rather than replacing anything.
+pub fn rename_noreplace(from: &File, to: &File, name: &str) -> io::Result<()> {
+    const RENAME_NOREPLACE: u32 = 1;
+    let c = CString::new(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let rc = unsafe {
+        renameat2(
+            from.as_raw_fd(),
+            c.as_ptr(),
+            to.as_raw_fd(),
+            c.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Wait for readability on `fd` with a millisecond timeout. Returns `Ok(true)` if ready.
 pub fn poll_readable(fd: c_int, timeout_ms: c_int) -> io::Result<bool> {
     let mut pfd = PollFd {
@@ -441,6 +479,15 @@ impl FileLock {
         Self::acquire_file(file, LOCK_SH).map(Some)
     }
 
+    /// `flock(LOCK_EX)` on a directory, which can only be opened read-only.
+    pub fn lock_dir_exclusive(dir: &Path) -> io::Result<Self> {
+        Self::acquire_file(File::open(dir)?, LOCK_EX)
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
     #[allow(dead_code)]
     pub fn lock_shared(path: &Path) -> io::Result<Self> {
         Self::acquire(path, LOCK_SH)
@@ -522,8 +569,8 @@ pub fn pick_free_tcp_port() -> io::Result<u16> {
 
 /// Move this process into a fresh user+net namespace whose only interface is `lo`.
 ///
-/// The uid/gid map is the identity, never root: unfsd changes its ownership
-/// semantics when it believes it is root. `lo` is raised here because the
+/// The uid/gid map is the identity, never root: the `nix-store --restore` that
+/// installs the outputs must act as the real build user. `lo` is raised here because the
 /// namespace capabilities are dropped at the next `execve`. The kernel rejects
 /// `CLONE_NEWUSER` from a multi-threaded process, so call this before any thread exists.
 pub fn enter_private_netns() -> io::Result<()> {

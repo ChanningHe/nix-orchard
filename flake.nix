@@ -273,10 +273,10 @@
         # Verify all Darwin arm64 Mach-O guest tools (magic 0xfeedfacf -> cffaedfe)
         # and run host Linux unit test of orchard-ext-ctl framed protocol
         guest-tools-unit = pkgs.runCommand "check-guest-tools" {
-          nativeBuildInputs = [ guestTools pkgs.gcc pkgs.python3 pkgs.coreutils ];
+          nativeBuildInputs = [ guestTools pkgs.gcc pkgs.python3 pkgs.coreutils pkgs.nix ];
         } ''
           set -euo pipefail
-          for bin in orchard-ifconfig orchard-mount-nfs orchard-ext-ctl dyld-prewarm; do
+          for bin in orchard-ifconfig orchard-mount-nfs orchard-ext-ctl dyld-prewarm orchard-store; do
             test -x "${guestTools}/bin/$bin"
             MAGIC=$(od -An -tx1 -N4 "${guestTools}/bin/$bin" | tr -d ' \n')
             test "$MAGIC" = "cffaedfe"
@@ -286,14 +286,20 @@
           cc -O2 -Wall -o "$TMPDIR/dyld-prewarm-test" ${./guest-tools}/dyld-prewarm-test.c
           "$TMPDIR/dyld-prewarm-test"
 
-          # Compile orchard-ext-ctl natively on Linux and verify framed FPING/FWARM/FRUN + legacy PING
+          # orchard-store's stream protocol and NAR codec, natively with sanitizers; nix-store is the oracle
+          cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o "$TMPDIR/orchard-store" ${toString guestTools.orchardStoreSources}
+          ORCHARD_STORE="$TMPDIR/orchard-store" PYTHONPATH=${./guest-tools/tests} PYTHONDONTWRITEBYTECODE=1 \
+            python3 -m unittest -v test_orchard_store
+
+          # Compile orchard-ext-ctl natively on Linux and verify framed FPING/FWARM/FCHECK/FRUN
           cc -O2 -Wall -Wextra -o "$TMPDIR/ext-ctl" ${./guest-tools/orchard-ext-ctl.c}
           cat > "$TMPDIR/mock-runner.sh" <<'EOF'
           #!/bin/sh
           if [ "$1" = "--warm" ]; then
-            echo "warm-ok:$2:$3:$4:$5:$6"
-            if [ "$7" != "-" ]; then
-              sed 's/^/root:/' "$7"
+            echo "warm-ok:$#:$2:$3"
+            if [ "$3" != "-" ]; then
+              sed 's/^/root:/' "$3"
             fi
             exit 0
           fi
@@ -302,8 +308,8 @@
             exit 5
           fi
           if [ "$1" = "--run" ]; then
-            echo "MOUNTING" >&3
-            echo "hello-from-framed-build"
+            echo "UNPACKING" >&3
+            echo "run-args:$#:$2"
             echo "RUNNING" >&3
             exit 0
           fi
@@ -359,10 +365,14 @@
               assert ft == 0x15 and pl == b"ready", (ft, pl)
               c.close()
 
-              # 2. Legacy PING
+              # 2. A connection that does not start with a frame is closed without a reply
+              # (an RST when the rest of the line is still unread)
               c = connect()
               c.sendall(b"PING\n")
-              assert c.recv(32) == b"PONG\n"
+              try:
+                  assert c.recv(32) == b"", "unframed command answered"
+              except ConnectionResetError:
+                  pass
               c.close()
 
               def run_framed(cmd):
@@ -380,23 +390,33 @@
                           return fr[1], logs
 
               # 3. Framed FWARM without roots (the form orchard sends when nothing is hot)
-              done, logs = run_framed("FWARM 2049 2050 /nix/store 8 -")
-              assert done == b"0" and b"warm-ok:2049:2050:/nix/store:8:-" in logs, logs
+              done, logs = run_framed("FWARM 8")
+              assert done == b"0" and b"warm-ok:3:8:-" in logs, logs
               assert b"root:" not in logs, logs
 
               # 3b. Framed FWARM with one guest root per line after the command line
-              done, logs = run_framed("FWARM 2049 2050 /nix/store 4 /p\n/nix/store/aaa-x\n/nix/store/bbb-y\n")
+              done, logs = run_framed("FWARM 4\n/nix/store/aaa-x\n/nix/store/bbb-y\n")
               assert done == b"0", (done, logs)
-              assert b"warm-ok:2049:2050:/nix/store:4:/p" in logs, logs
+              assert ("warm-ok:3:4:" + roots_file).encode() in logs, logs
               assert b"root:/nix/store/aaa-x\nroot:/nix/store/bbb-y\n" in logs, logs
 
               # 3c. Framed FCHECK reports the runner's exit status
               done, logs = run_framed("FCHECK")
               assert (done, logs) == (b"5", b"check-ran\n"), (done, logs)
 
-              # 4. Framed FRUN
+              # 4. FRUN only takes a 32-digit lower-case hex nonce
+              nonce = "0123456789abcdef0123456789abcdef"
+              for bad in ["FRUN 0", "FRUN 0 " + nonce.upper(), "FRUN 0 " + nonce[:-1], "FRUN 0 " + nonce + "0",
+                          "FRUN 0 " + nonce[:-1] + "g", "FRUN 0 " + nonce + " extra"]:
+                  c = connect()
+                  send_framed(c, bad)
+                  ft, _ = recv_frame(c)
+                  assert ft == 0x14, (bad, ft)
+                  c.close()
+
+              # 4b. Framed FRUN
               c = connect()
-              send_framed(c, "FRUN 0 2049 2050 /nix/store /tmp/ctrl")
+              send_framed(c, "FRUN 0 " + nonce)
               assert recv_frame(c) == (0x10, b"")
               stages, logs, done = [], b"", None
               while True:
@@ -412,8 +432,8 @@
                       done = pl.decode()
                       break
               c.close()
-              assert stages == ["MOUNTING", "RUNNING"], stages
-              assert b"hello-from-framed-build" in logs, logs
+              assert stages == ["UNPACKING", "RUNNING"], stages
+              assert ("run-args:2:" + nonce).encode() in logs, logs
               assert done == "0", done
               assert p.wait(timeout=5) == 0
           finally:
@@ -422,6 +442,19 @@
                   p.wait()
           PYEOF
           echo "ok" > "$out"
+        '';
+
+        # orchard stream-put/stream-get against the guest's orchard-store (native) and the
+        # wire format's reference implementation; nix-store is the NAR oracle
+        stream-interop = pkgs.runCommand "check-stream-interop" {
+          nativeBuildInputs = [ orchardPkg pkgs.gcc pkgs.python3 pkgs.nix ];
+        } ''
+          set -euo pipefail
+          cc -O1 -g -Wall -Wextra -Werror -o "$TMPDIR/orchard-store" ${toString guestTools.orchardStoreSources}
+          ORCHARD=${orchardPkg}/bin/orchard ORCHARD_STORE="$TMPDIR/orchard-store" \
+            PYTHONPATH=${./guest-tools/tests}:${./crates/orchard/tests} PYTHONDONTWRITEBYTECODE=1 \
+            python3 -m unittest -v stream_interop
+          echo ok > "$out"
         '';
 
         # Verify pure-Nix build-time guest-base-initrd contents
@@ -448,7 +481,7 @@
                        bin/rewrite-dyld-cache \
                        lib/modules/fuse.ko lib/modules/hfsplus.ko \
                        overlay/sbin/orchard-ifconfig overlay/sbin/orchard-mount-nfs overlay/sbin/orchard-ext-ctl \
-                       overlay/sbin/dyld-prewarm dyld/DarwinVariant.plist \
+                       overlay/sbin/dyld-prewarm overlay/sbin/orchard-store dyld/DarwinVariant.plist \
                        overlay/private/etc/orchard-ext-init.sh \
                        overlay/System/Library/LaunchDaemons/com.nix-orchard.external.plist; do
             grep -qx "$entry" "$TMPDIR/toc.txt"

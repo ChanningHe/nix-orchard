@@ -360,6 +360,10 @@ pub struct ProvisioningConfig {
     pub ipsw_path: Option<PathBuf>,
     pub ramdisk_sha256: Option<String>,
     pub image_size_mib: u64,
+    /// `disk0s2`, the HFSX store image partition.
+    pub store_image_mib: u64,
+    /// `disk0s3`, the HFSX scratch partition the guest unions over the store.
+    pub scratch_mib: u64,
     pub nopac: NoPacMode,
 }
 
@@ -369,17 +373,20 @@ pub struct ExternalBuilderConfig {
     pub timeout_sec: u64,
     pub restore_mode: RestoreMode,
     pub snapshot_dir: PathBuf,
+    /// Size of the per-build stream disk (the guest's `/dev/rmd0`).
+    pub stream_disk_mib: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPaths {
     pub cloud_hypervisor: String,
     pub passt: String,
-    pub unfsd: String,
     pub qemu: String,
     pub ssh: String,
     pub ssh_keygen: String,
     pub nix: String,
+    /// Must keep the `nix-store` name: `nix` dispatches on argv[0].
+    pub nix_store: String,
     pub curl: String,
     pub tar: String,
     pub zstd: String,
@@ -576,6 +583,8 @@ impl Config {
             ipsw_path: opt_str(prov, "ipsw_path").map(PathBuf::from),
             ramdisk_sha256: opt_str(prov, "ramdisk_sha256").map(String::from),
             image_size_mib: prov.get_u64("image_size_mib").unwrap_or(10240).max(512),
+            store_image_mib: prov.get_u64("store_image_mib").unwrap_or(32768).max(64),
+            scratch_mib: prov.get_u64("scratch_mib").unwrap_or(65536).max(64),
             nopac: match opt_str(prov, "nopac") {
                 Some(s) => NoPacMode::parse(s)?,
                 None => NoPacMode::Auto,
@@ -594,6 +603,7 @@ impl Config {
                 Some(s) => PathBuf::from(s),
                 None => state_dir.join("external-snapshot"),
             },
+            stream_disk_mib: eb.get_u64("stream_disk_mib").unwrap_or(65536).max(2),
         };
 
         let t = root.get("tools").unwrap_or(&JsonValue::Null);
@@ -602,11 +612,11 @@ impl Config {
                 .unwrap_or("cloud-hypervisor")
                 .to_string(),
             passt: opt_str(t, "passt").unwrap_or("passt").to_string(),
-            unfsd: opt_str(t, "unfsd").unwrap_or("unfsd").to_string(),
             qemu: opt_str(t, "qemu").unwrap_or("qemu-system-aarch64").to_string(),
             ssh: opt_str(t, "ssh").unwrap_or("ssh").to_string(),
             ssh_keygen: opt_str(t, "ssh_keygen").unwrap_or("ssh-keygen").to_string(),
             nix: opt_str(t, "nix").unwrap_or("nix").to_string(),
+            nix_store: opt_str(t, "nix_store").unwrap_or("nix-store").to_string(),
             curl: opt_str(t, "curl").unwrap_or("curl").to_string(),
             tar: opt_str(t, "tar").unwrap_or("tar").to_string(),
             zstd: opt_str(t, "zstd").unwrap_or("zstd").to_string(),
@@ -765,7 +775,7 @@ impl Config {
             .effective_root_uuid()
             .unwrap_or_else(|_| "auto".to_string());
         format!(
-            "v3|mode={}|disk={}|kc={}|kernel={}:{}|initrd={}:{}|uuid={}|vcpus={}|cpus={}|mem={}|cma={}|fki_r={}|xnu_r={}|net={}|store={}|args={}",
+            "v4|mode={}|disk={}|kc={}|kernel={}:{}|initrd={}:{}|uuid={}|vcpus={}|cpus={}|mem={}|cma={}|fki_r={}|xnu_r={}|net={}|store={}|stream_mib={}|args={}",
             self.mode.as_str(),
             disk_sig,
             kc_sig,
@@ -782,6 +792,7 @@ impl Config {
             self.resources.xnu_ram_mib,
             self.networking.mode.as_str(),
             self.storage.extra_store_disk_gib,
+            self.external_builder.stream_disk_mib,
             self.resources.boot_args,
         )
     }
@@ -892,6 +903,19 @@ mod tests {
             cfg.resolved_disk_path(),
             PathBuf::from("/var/lib/nix-orchard/base-disk.img")
         );
+    }
+
+    #[test]
+    fn snapshot_fingerprint_tracks_stream_disk_size() {
+        let with_stream = |mib: u64| {
+            Config::from_json_str(&format!(
+                r#"{{"version": 1, "kernel_collection": "/tmp/kc.bin",
+                     "external_builder": {{"stream_disk_mib": {mib}}}}}"#
+            ))
+            .unwrap()
+            .snapshot_fingerprint()
+        };
+        assert_ne!(with_stream(65536), with_stream(4096));
     }
 
     #[test]

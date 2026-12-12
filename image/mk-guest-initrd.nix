@@ -15,6 +15,8 @@
 #   orchard.root_uuid=<UUID>  (required for XNU rootfs mount)
 #   orchard.quiet=<0|1>       (default: 1; 0 sets kernel printk=7 & verbose console)
 #   orchard.disk=<DEV>        (default: /dev/vda)
+#   orchard.stream=1          (external builder: /dev/vdb is the stream disk; xnu.ko opens
+#                              it as md0, read-write with O_DIRECT)
 #   orchard.bootargs=<ARGS>   ('+' decoded to space, e.g. a=1+b=2)
 #   orchard.bootargs_b64=<B64>(base64-encoded bootargs, alternative to orchard.bootargs)
 { pkgs, guestKernel, kmods }:
@@ -37,6 +39,7 @@ let
     ROOT_UUID=""
     QUIET=1
     DISK="/dev/vda"
+    STREAM=0
     BOOTARGS="amfi_get_out_of_my_way=1 cs_enforcement_disable=1 lp-sip0=2050"
 
     set -f
@@ -59,6 +62,9 @@ let
           ;;
         orchard.disk=*)
           DISK="''${tok#orchard.disk=}"
+          ;;
+        orchard.stream=1)
+          STREAM=1
           ;;
         orchard.bootargs=*)
           BOOTARGS=$(printf '%s' "''${tok#orchard.bootargs=}" | tr '+' ' ')
@@ -105,11 +111,18 @@ let
       echo 7 > /proc/sys/kernel/printk 2>/dev/null || true
     fi
 
+    # Without O_DIRECT the stream disk reads pages cached in the snapshot and
+    # loses writes when the VM stops (md0 has no sync).
+    set --
+    if [ "$STREAM" = "1" ]; then
+      set -- hostdisk=/dev/vdb hostdisk_rw=1 hostdisk_direct=1
+    fi
     insmod /lib/modules/xnu.ko \
       image=xnu/kc.bin mode=3 ram_mb="$XNU_MB" cpus="$XNU_CPUS" \
       fb_width=0 fb_height=0 \
       disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$ROOT_UUID" \
       quiet_console="$QUIET" \
+      "$@" \
       bootargs="\"''${BOOTARGS}\""
     RC=$?
     if [ "$RC" -ne 0 ] || [ "$QUIET" = "0" ]; then
@@ -162,6 +175,12 @@ pkgs.runCommand "orchard-guest-base-initrd.cpio.gz" {
   decompress_mod "net/bridge/bridge.ko" "bridge.ko"
   cp "${extraDir}/fki.ko" "$ROOT/lib/modules/fki.ko"
   cp "${extraDir}/xnu.ko" "$ROOT/lib/modules/xnu.ko"
+  # An unknown module parameter is only logged, which would leave the stream
+  # disk buffered: refuse an xnu.ko without hostdisk_direct.
+  grep -a -q 'parmtype=hostdisk_direct:int' "$ROOT/lib/modules/xnu.ko" || {
+    echo "ERROR: xnu.ko lacks the hostdisk_direct parameter (parmtype=hostdisk_direct:int)" >&2
+    exit 1
+  }
 
   for ko in llc.ko stp.ko bridge.ko fki.ko xnu.ko; do
     test -s "$ROOT/lib/modules/$ko"

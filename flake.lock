@@ -44,11 +44,11 @@
         "xnulinux": "xnulinux"
       },
       "locked": {
-        "lastModified": 1796971640,
-        "narHash": "sha256-R+ymRdWD0+2FxdH5Ifs6zXS2avc/7tEf32+EawORXUs=",
+        "lastModified": 1797030632,
+        "narHash": "sha256-NNX1dgdXl7DkyiKQDBTaahDn76ZiUe9TEbzuGR1mwuo=",
         "owner": "ChanningHe",
         "repo": "xnulinux-nopac",
-        "rev": "5cd9919912417a8ad7cceb8c489af8210ab100f1",
+        "rev": "90b096d0f76328e02056f1492e33b6240d4f9ec8",
         "type": "github"
       },
       "original": {

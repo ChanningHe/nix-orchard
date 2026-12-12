@@ -621,11 +621,11 @@ mod tests {
         ToolPaths {
             cloud_hypervisor: "cloud-hypervisor".into(),
             passt: "passt".into(),
-            unfsd: "unfsd".into(),
             qemu: "qemu-system-aarch64".into(),
             ssh: "ssh".into(),
             ssh_keygen: "ssh-keygen".into(),
             nix: "nix".into(),
+            nix_store: "nix-store".into(),
             curl: "curl".into(),
             tar: "tar".into(),
             zstd: "zstd".into(),

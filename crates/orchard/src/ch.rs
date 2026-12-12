@@ -169,11 +169,13 @@ pub fn vm_shutdown(api_sock: &Path) -> io::Result<()> {
 
 /// Create a zero-copy per-VM Cloud Hypervisor snapshot restore view:
 /// symlinks `memory-ranges` and `state.json`, and rewrites `config.json`
-/// with the per-VM CoW disk overlay, `passt` vhost-user socket, and console log.
+/// with the per-VM CoW disk overlay, the per-build stream disk (the second
+/// disk, required when given), `passt` vhost-user socket, and console log.
 pub fn create_snap_view(
     snapshot_dir: &Path,
     view_dir: &Path,
     disk_overlay: &Path,
+    stream_disk: Option<&Path>,
     passt_sock: &Path,
     console_log: &Path,
 ) -> io::Result<()> {
@@ -192,11 +194,28 @@ pub fn create_snap_view(
     let mut cfg = json::parse(&cfg_raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-    if let Some(disks) = cfg.get_mut("disks").and_then(JsonValue::as_array_mut) {
-        if let Some(first) = disks.first_mut().and_then(JsonValue::as_object_mut) {
-            first.insert(
+    let mut paths = vec![disk_overlay];
+    paths.extend(stream_disk);
+    let disks = cfg
+        .get_mut("disks")
+        .and_then(JsonValue::as_array_mut)
+        .map(|d| d.as_mut_slice())
+        .unwrap_or_default();
+    if disks.len() < paths.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "snapshot config has {} disk(s), the restore needs {}",
+                disks.len(),
+                paths.len()
+            ),
+        ));
+    }
+    for (disk, path) in disks.iter_mut().zip(paths) {
+        if let Some(d) = disk.as_object_mut() {
+            d.insert(
                 "path".to_string(),
-                JsonValue::from(disk_overlay.to_string_lossy().as_ref()),
+                JsonValue::from(path.to_string_lossy().as_ref()),
             );
         }
     }
@@ -419,7 +438,7 @@ mod tests {
         fs::write(snap.join("vm/state.json"), b"{}").unwrap();
         fs::write(
             snap.join("vm/config.json"),
-            r#"{"disks":[{"path":"/old.raw"}],"net":[{"vhost_user":true,"vhost_socket":"/old.sock"}],"serial":{"mode":"File","file":"/old.log"}}"#,
+            r#"{"disks":[{"path":"/old.raw"},{"path":"/old-stream.raw"}],"net":[{"vhost_user":true,"vhost_socket":"/old.sock"}],"serial":{"mode":"File","file":"/old.log"}}"#,
         )
         .unwrap();
 
@@ -428,16 +447,16 @@ mod tests {
             &snap,
             &view,
             Path::new("/new/disk.raw"),
+            Some(Path::new("/new/stream.raw")),
             Path::new("/new/passt.sock"),
             Path::new("/new/console.log"),
         )
         .unwrap();
 
         let parsed = json::parse(&fs::read_to_string(view.join("config.json")).unwrap()).unwrap();
-        assert_eq!(
-            parsed.get_array("disks").unwrap()[0].get_str("path"),
-            Some("/new/disk.raw")
-        );
+        let disks = parsed.get_array("disks").unwrap();
+        assert_eq!(disks[0].get_str("path"), Some("/new/disk.raw"));
+        assert_eq!(disks[1].get_str("path"), Some("/new/stream.raw"));
         assert_eq!(
             parsed.get_array("net").unwrap()[0].get_str("vhost_socket"),
             Some("/new/passt.sock")
@@ -447,6 +466,24 @@ mod tests {
             Some("/new/console.log")
         );
         assert!(view.join("memory-ranges").symlink_metadata().unwrap().file_type().is_symlink());
+        crate::storage::make_writable_and_remove_all(&dir);
+    }
+
+    #[test]
+    fn snap_view_refuses_a_snapshot_without_a_stream_disk() {
+        let dir = tmp_dir("snapview1");
+        let snap = dir.join("snap");
+        fs::create_dir_all(snap.join("vm")).unwrap();
+        fs::write(snap.join("vm/config.json"), r#"{"disks":[{"path":"/old.raw"}]}"#).unwrap();
+        let res = create_snap_view(
+            &snap,
+            &dir.join("view"),
+            Path::new("/new/disk.raw"),
+            Some(Path::new("/new/stream.raw")),
+            Path::new("/new/passt.sock"),
+            Path::new("/new/console.log"),
+        );
+        assert!(res.is_err());
         crate::storage::make_writable_and_remove_all(&dir);
     }
 

@@ -66,7 +66,8 @@ let
 
     i=0
     while [ "$i" -lt 100 ]; do
-      if [ -b /dev/vda ] && [ -b /dev/vdb1 ] && [ -b /dev/vdc ] && [ -c /dev/fuse ]; then
+      if [ -b /dev/vda ] && [ -b /dev/vdb1 ] && [ -b /dev/vdb2 ] && [ -b /dev/vdb3 ] \
+         && [ -b /dev/vdc ] && [ -c /dev/fuse ]; then
         break
       fi
       sleep 0.1
@@ -74,6 +75,8 @@ let
     done
     [ -b /dev/vda ] || fail "/dev/vda (APFS source) not found"
     [ -b /dev/vdb1 ] || fail "/dev/vdb1 (target HFS+ partition) not found"
+    [ -b /dev/vdb2 ] || fail "/dev/vdb2 (store image partition) not found"
+    [ -b /dev/vdb3 ] || fail "/dev/vdb3 (scratch partition) not found"
     [ -b /dev/vdc ] || fail "/dev/vdc (SystemOS cryptex) not found"
     [ -c /dev/fuse ] || fail "/dev/fuse not found"
     stage_done wait_devices
@@ -104,6 +107,10 @@ let
     echo "orchard-provision: formatting /dev/vdb1 as Journaled HFS+..."
     /bin/mkfs.hfsplus -J -v macOS /dev/vdb1 || fail "mkfs.hfsplus failed"
     mount -t hfsplus -o rw,force /dev/vdb1 /dst || fail "mount hfsplus failed"
+    # The store image and the scratch partition are case-sensitive HFSX, like
+    # the store, and left empty; the guest's orchard-store mounts them.
+    /bin/mkfs.hfsplus -s -v nixstore /dev/vdb2 || fail "mkfs.hfsplus /dev/vdb2 failed"
+    /bin/mkfs.hfsplus -s -v scratch /dev/vdb3 || fail "mkfs.hfsplus /dev/vdb3 failed"
     stage_done mkfs
 
     echo "orchard-provision: copying macOS rootfs from $SRC_ROOT to HFS+..."
@@ -171,7 +178,7 @@ let
     cp -a /overlay/. /dst/ || fail "cp overlay failed"
     chown -R 0:0 /dst || fail "chown rootfs failed"
     chmod 0755 /dst/sbin/orchard-ifconfig /dst/sbin/orchard-mount-nfs /dst/sbin/orchard-ext-ctl \
-               /dst/sbin/dyld-prewarm \
+               /dst/sbin/dyld-prewarm /dst/sbin/orchard-store \
                /dst/private/etc/orchard-ext-init.sh || fail "chmod guest tools failed"
     chmod 0644 /dst/System/Library/LaunchDaemons/*.plist 2>/dev/null || true
     stage_done install_overlay
@@ -286,6 +293,7 @@ pkgs.runCommand "orchard-provision-initrd.cpio.gz" {
   cp "${guestTools}/bin/orchard-mount-nfs" "$ROOT/overlay/sbin/orchard-mount-nfs"
   cp "${guestTools}/bin/orchard-ext-ctl" "$ROOT/overlay/sbin/orchard-ext-ctl"
   cp "${guestTools}/bin/dyld-prewarm" "$ROOT/overlay/sbin/dyld-prewarm"
+  cp "${guestTools}/bin/orchard-store" "$ROOT/overlay/sbin/orchard-store"
   # Minimal valid plist: dyld and libsystem_darwin only test for existence.
   cat > "$ROOT/dyld/DarwinVariant.plist" <<'PLIST_EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -302,6 +310,7 @@ PLIST_EOF
              "$ROOT/overlay/sbin/orchard-mount-nfs" \
              "$ROOT/overlay/sbin/orchard-ext-ctl" \
              "$ROOT/overlay/sbin/dyld-prewarm" \
+             "$ROOT/overlay/sbin/orchard-store" \
              "$ROOT/overlay/private/etc/orchard-ext-init.sh"
   chmod 0644 "$ROOT/overlay/System/Library/LaunchDaemons/com.nix-orchard.external.plist"
 
