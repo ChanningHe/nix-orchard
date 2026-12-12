@@ -323,6 +323,24 @@ mod tests {
     }
 
     #[test]
+    fn cloned_disk_matches_a_source_with_data_between_holes() {
+        let dir = tmp_dir("clone-extents");
+        let (src, dst) = (dir.join("src.raw"), dir.join("dst.raw"));
+        let mib = 1024 * 1024;
+        let mut f = File::create(&src).unwrap();
+        f.write_all(&[0xa5; 4096]).unwrap();
+        f.seek(SeekFrom::Start(5 * mib)).unwrap();
+        f.write_all(&[0x5a; 4096]).unwrap();
+        f.set_len(9 * mib).unwrap();
+        drop(f);
+
+        clone_disk_cow(&src, &dst).unwrap();
+
+        assert_eq!(fs::read(&dst).unwrap(), fs::read(&src).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn creates_valid_qcow2_v3_overlay() {
         let dir = tmp_dir("qcow2");
         let base = dir.join("base.raw");

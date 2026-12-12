@@ -29,7 +29,10 @@ pub const LOCK_NB: c_int = 4;
 pub const LOCK_UN: c_int = 8;
 
 /// Linux `_IOW(0x94, 9, int)` for instant CoW file cloning (ZFS/Btrfs/XFS).
-pub const FICLONE: u64 = 0x4004_9409;
+const FICLONERANGE: u64 = 0x4020_940d;
+const SEEK_DATA: c_int = 3;
+const SEEK_HOLE: c_int = 4;
+const ENXIO: i32 = 6;
 
 pub const POLLIN: i16 = 0x0001;
 pub const POLLERR: i16 = 0x0008;
@@ -92,6 +95,7 @@ extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn flock(fd: c_int, operation: c_int) -> c_int;
     fn ioctl(fd: c_int, request: u64, ...) -> c_int;
+    fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
     fn poll(fds: *mut PollFd, nfds: u64, timeout: c_int) -> c_int;
     fn sigaction(signum: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
     fn _exit(status: c_int) -> !;
@@ -342,7 +346,17 @@ pub fn poll_readable(fd: c_int, timeout_ms: c_int) -> io::Result<bool> {
     Ok(rc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0)
 }
 
-/// Instant zero-subprocess CoW file clone via `ioctl(dst, FICLONE, src)`.
+#[repr(C)]
+struct FileCloneRange {
+    src_fd: i64,
+    src_offset: u64,
+    src_length: u64,
+    dest_offset: u64,
+}
+
+/// CoW clone of `src` into `dst`, one `FICLONERANGE` per data extent of `src`.
+/// A whole-file `FICLONE` costs time proportional to the apparent size on ZFS,
+/// holes included (~21 ms/GiB), and the snapshot disk is mostly hole.
 pub fn reflink_file(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
@@ -353,16 +367,45 @@ pub fn reflink_file(src: &Path, dst: &Path) -> io::Result<()> {
         .create(true)
         .truncate(true)
         .open(dst)?;
-    // AAPCS64 variadic ioctl expects a 64-bit third argument
-    let rc = unsafe { ioctl(dst_f.as_raw_fd(), FICLONE, src_f.as_raw_fd() as u64) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        let err = io::Error::last_os_error();
+    let res = clone_data_extents(&src_f, &dst_f);
+    if res.is_err() {
         drop(dst_f);
         let _ = fs::remove_file(dst);
-        Err(err)
     }
+    res
+}
+
+fn clone_data_extents(src: &File, dst: &File) -> io::Result<()> {
+    let len = src.metadata()?.len();
+    dst.set_len(len)?;
+    let fd = src.as_raw_fd();
+    let mut off: u64 = 0;
+    while off < len {
+        let data = unsafe { lseek(fd, off as i64, SEEK_DATA) };
+        if data < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ENXIO) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        let hole = unsafe { lseek(fd, data, SEEK_HOLE) };
+        if hole < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let range = FileCloneRange {
+            src_fd: fd as i64,
+            src_offset: data as u64,
+            src_length: (hole - data) as u64,
+            dest_offset: data as u64,
+        };
+        let range_ptr = &range as *const FileCloneRange;
+        if unsafe { ioctl(dst.as_raw_fd(), FICLONERANGE, range_ptr) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        off = hole as u64;
+    }
+    Ok(())
 }
 
 /// Probe whether `FICLONE` works on the filesystem holding `dir` (or its parent
