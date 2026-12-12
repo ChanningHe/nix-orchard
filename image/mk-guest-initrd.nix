@@ -125,10 +125,10 @@ let
       "$@" \
       bootargs="\"''${BOOTARGS}\""
     RC=$?
-    if [ "$RC" -ne 0 ] || [ "$QUIET" = "0" ]; then
-      echo "orchard-init: xnu.ko exited with status $RC"
-      dmesg | tail -n 40
-    fi
+    # Also when quiet: why the run ended (an XNU fault, a halt) is only in
+    # pr_info lines the quiet console drops, and the host prints this tail.
+    echo "orchard-init: xnu.ko exited with status $RC"
+    dmesg | tail -n 40
     poweroff -f
   '';
 in

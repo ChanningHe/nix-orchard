@@ -262,7 +262,7 @@ fn capture_vm(cfg: &Config, tmp_snap: &Path, debug: bool) -> Result<JsonValue, S
         &console_log,
         debug,
     );
-    if res.is_err() && debug {
+    if res.is_err() {
         vmm::dump_console_tail(&console_log, 80);
     }
     let _ = fs::remove_file(&disk_overlay);
@@ -344,7 +344,7 @@ fn fill_store_image(
         }
         Ok(())
     });
-    if res.is_err() && debug {
+    if res.is_err() {
         vmm::dump_console_tail(&console_log, 80);
     }
     res

@@ -1018,9 +1018,7 @@ pub fn run_external_build(
             eprintln!("orchard(ext): {e}");
             drop(ch_proc);
             let panicked = vmm::scan_console_panic(&files.console_log).is_some();
-            if debug || panicked {
-                vmm::dump_console_tail(&files.console_log, 60);
-            }
+            vmm::dump_console_tail(&files.console_log, 60);
             slot_guard.report_and_release(
                 1,
                 t_vm_running_ms,
@@ -1079,7 +1077,7 @@ pub fn run_external_build(
                 for l in lines {
                     eprintln!("  {l}");
                 }
-            } else if debug {
+            } else {
                 vmm::dump_console_tail(&files.console_log, 40);
             }
             eprintln!(
