@@ -556,11 +556,15 @@ pub(crate) fn write_framed_cmd(stream: &mut TcpStream, cmd: &str) -> io::Result<
     stream.flush()
 }
 
-/// Read one guest frame `[type: u8][len: u32 BE][payload]`.
+/// Read one guest frame `[type: u8][len: u32 BE][payload]`, all of it before
+/// `deadline`: a guest trickling one byte at a time cannot hold the host past it.
 /// Returns `Ok(None)` on clean EOF, `Err(InvalidData)` if first byte is not a valid frame type.
-pub(crate) fn read_guest_frame(stream: &mut TcpStream) -> io::Result<Option<(u8, Vec<u8>)>> {
+pub(crate) fn read_guest_frame(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut ftype = [0u8; 1];
-    match stream.read_exact(&mut ftype) {
+    match read_exact_by(stream, &mut ftype, deadline) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
@@ -573,7 +577,7 @@ pub(crate) fn read_guest_frame(stream: &mut TcpStream) -> io::Result<Option<(u8,
         ));
     }
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
+    read_exact_by(stream, &mut len_buf, deadline)?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > 16 * 1024 * 1024 {
         return Err(io::Error::new(
@@ -582,10 +586,25 @@ pub(crate) fn read_guest_frame(stream: &mut TcpStream) -> io::Result<Option<(u8,
         ));
     }
     let mut payload = vec![0u8; len];
-    if len > 0 {
-        stream.read_exact(&mut payload)?;
-    }
+    read_exact_by(stream, &mut payload, deadline)?;
     Ok(Some((t, payload)))
+}
+
+fn read_exact_by(stream: &mut TcpStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn try_framed_ping(ctrl_port: u16, timeout: Duration) -> bool {
@@ -594,10 +613,12 @@ fn try_framed_ping(ctrl_port: u16, timeout: Duration) -> bool {
         return false;
     };
     let _ = s.set_nodelay(true);
-    let _ = s.set_read_timeout(Some(timeout));
     let _ = s.set_write_timeout(Some(timeout));
     write_framed_cmd(&mut s, "FPING").is_ok()
-        && matches!(read_guest_frame(&mut s), Ok(Some((FRAME_PONG | FRAME_OK, _))))
+        && matches!(
+            read_guest_frame(&mut s, Instant::now() + timeout),
+            Ok(Some((FRAME_PONG | FRAME_OK, _)))
+        )
 }
 
 pub(crate) fn wait_for_guest_ping(
@@ -653,7 +674,6 @@ fn trigger_guest_run(
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("connect for guest FRUN failed: {e}"))?;
     let _ = s.set_nodelay(true);
-    let _ = s.set_read_timeout(Some(remaining));
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
 
     let epoch = SystemTime::now()
@@ -662,13 +682,17 @@ fn trigger_guest_run(
         .unwrap_or(0);
     write_framed_cmd(&mut s, &format!("FRUN {epoch} {}", stream::nonce_hex(nonce)))
         .map_err(|e| format!("write FRUN failed: {e}"))?;
-    match read_guest_frame(&mut s) {
-        Ok(Some((FRAME_OK, _))) => {
-            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-            Ok(s)
-        }
+    match read_guest_frame(&mut s, Instant::now() + remaining) {
+        Ok(Some((FRAME_OK, _))) => Ok(s),
         other => Err(format!("guest did not acknowledge FRUN: {other:?}")),
     }
+}
+
+/// Once a frame has started, the rest of it must follow within this long.
+const FRAME_STALL: Duration = Duration::from_secs(5);
+
+fn frame_deadline(deadline: Instant) -> Instant {
+    deadline.min(Instant::now() + FRAME_STALL)
 }
 
 /// Forward the guest's build log to stdout until `DONE`. Returns its exit
@@ -682,7 +706,7 @@ fn forward_guest_frames(
     let fd = stream.as_raw_fd();
     while Instant::now() < deadline && !sys::shutdown_requested() {
         match sys::poll_readable(fd, 50) {
-            Ok(true) => match read_guest_frame(&mut stream) {
+            Ok(true) => match read_guest_frame(&mut stream, frame_deadline(deadline)) {
                 Ok(Some((FRAME_LOG, payload))) => {
                     let mut out = io::stdout();
                     let _ = out.write_all(&payload);
@@ -1102,6 +1126,31 @@ pub fn run_external_build(
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn a_trickled_frame_cannot_outlast_the_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let guest = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(&[FRAME_LOG, 0, 0, 0, 8]);
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(400));
+                if s.write_all(b"x").is_err() {
+                    return;
+                }
+            }
+        });
+        let mut host = TcpStream::connect(addr).unwrap();
+        let start = Instant::now();
+
+        let res = read_guest_frame(&mut host, start + Duration::from_secs(1));
+
+        assert!(res.is_err(), "{res:?}");
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        drop(host);
+        guest.join().unwrap();
+    }
 
     /// Fake orchard-ext-ctl mirroring the real agent: FPING -> PONG and keep
     /// listening; FRUN -> (slow) OK, then close the listener for good.

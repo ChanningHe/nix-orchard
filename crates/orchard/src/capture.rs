@@ -47,6 +47,8 @@ const FILL_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Upper bound for pre-warming in the capture guest; `dyld-prewarm` kills each
 /// child after 10 s, so this only trips on a hung guest.
 const FWARM_TIMEOUT: Duration = Duration::from_secs(600);
+/// Bound on the guest log kept from one capture command.
+const MAX_COMMAND_LOG: usize = 4 * 1024 * 1024;
 
 /// Send one framed command and collect its streamed output until `DONE`.
 fn run_framed_command(
@@ -59,12 +61,12 @@ fn run_framed_command(
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("connect for {verb} failed: {e}"))?;
     let _ = s.set_nodelay(true);
-    let _ = s.set_read_timeout(Some(timeout));
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     write_framed_cmd(&mut s, cmd).map_err(|e| format!("write {verb} failed: {e}"))?;
+    let deadline = Instant::now() + timeout;
     let mut log = Vec::new();
     loop {
-        match read_guest_frame(&mut s) {
+        match read_guest_frame(&mut s, deadline) {
             Ok(Some((FRAME_DONE, payload))) => {
                 let rc = String::from_utf8_lossy(&payload)
                     .split_whitespace()
@@ -73,7 +75,10 @@ fn run_framed_command(
                     .unwrap_or(1);
                 return Ok((rc, String::from_utf8_lossy(&log).into_owned()));
             }
-            Ok(Some((FRAME_LOG, payload))) => log.extend_from_slice(&payload),
+            Ok(Some((FRAME_LOG, payload))) => {
+                let room = MAX_COMMAND_LOG.saturating_sub(log.len());
+                log.extend_from_slice(&payload[..payload.len().min(room)]);
+            }
             Ok(Some((FRAME_STAGE | FRAME_OK, _))) => continue,
             Ok(Some((FRAME_ERR, payload))) => {
                 return Err(format!(
