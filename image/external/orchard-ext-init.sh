@@ -5,11 +5,14 @@
 #
 # Modes:
 #   (no args)                 : Boot init -> start orchard-ext-ctl on :7777
-#   --warm <jobs> <roots|->   : dyld closure pre-warm of the store paths listed in
-#                               <roots> (one per line), then scrub free memory
+#   --warm <jobs> <roots|->   : mount s2 read-only on /nix/store, dyld closure pre-warm
+#                               of the store paths listed in <roots> (one per line),
+#                               then scrub free memory
 #   --check                   : dyld closure self-check, run in the capture guest right
 #                               before the snapshot (a capture guest resumed after
 #                               vm.snapshot is unreachable)
+#   --fill <nonce>            : fill the store image (s2) from the capture's PUT and
+#                               leave it mounted read-only on /nix/store
 #   --run <nonce>             : unpack the PUT, run the build script, pack the outputs.
 #                               Exit status: orchard-store's 90/91/92/95, else the
 #                               build script's
@@ -61,8 +64,13 @@ scrub_memory() {
 if [ "${1:-}" = "--warm" ]; then
   JOBS="${2:-1}"
   ROOTS="${3:--}"
-  # A failed pre-warm only costs speed: report it and keep the snapshot.
+  # A failed pre-warm only costs speed: report it and keep the snapshot. A store
+  # image that does not mount is broken: fail, so the capture keeps the old one.
   if [ "$ROOTS" != "-" ] && [ -s "$ROOTS" ]; then
+    if ! /sbin/orchard-store mount; then
+      echo "orchard-ext: FATAL: mounting the store image failed"
+      exit 1
+    fi
     echo "orchard-ext: dyld closure pre-warm (-j $JOBS)"
     /sbin/dyld-prewarm -j "$JOBS" -l "$PREWARM_BUILT" -f "$ROOTS"
     echo "orchard-prewarm: rc=$?"
@@ -73,6 +81,10 @@ fi
 
 if [ "${1:-}" = "--check" ]; then
   exec /sbin/dyld-prewarm -c "$PREWARM_BUILT"
+fi
+
+if [ "${1:-}" = "--fill" ]; then
+  exec /sbin/orchard-store fill "$2"
 fi
 
 if [ "${1:-}" = "--run" ]; then

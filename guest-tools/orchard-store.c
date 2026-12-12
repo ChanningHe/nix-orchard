@@ -10,6 +10,14 @@
  *   orchard-store pack <nonce>
  *     Unmount the union, mount s3 alone read-only, dump each declared output that exists
  *     as a NAR and commit them as an OUT stream on /dev/rmd0 (header block written last).
+ *   orchard-store fill <nonce>
+ *     The warm snapshot capture's first boot: verify the PUT like unpack, mount s2
+ *     read-write on /nix/store, remove the declared outputs and unpack every STORE NAR
+ *     into it, remount s2 read-only and have the host write the root disk file back
+ *     (sync, then DKIOCSYNCHRONIZECACHE: XnuDisk writes only reach Linux's page cache
+ *     until a flush). The BUILD and RUN entries are left unused and s3 is not mounted.
+ *   orchard-store mount
+ *     The capture's second boot: mount s2 read-only on /nix/store (no-op when it is).
  *
  * Exit status: 0 ok; 90 the PUT failed verification and nothing was touched; 91 the PUT
  * failed to parse or unpack; 92 a mount after unpacking failed; 95 no OUT was committed;
@@ -18,6 +26,8 @@
  * The Linux build (unit tests) takes the paths that stand in for the devices and mounts:
  *   orchard-store unpack <nonce> <stream> <store> <build> <state>
  *   orchard-store pack <nonce> <stream> <store> <state>
+ *   orchard-store fill <nonce> <stream> <store>
+ *   orchard-store mount
  */
 #include "orchard-store.h"
 
@@ -75,26 +85,35 @@ static int read_outputs(const char *state, struct names *ns) {
 	return 0;
 }
 
-static int unpack_all(struct rd *r, const struct index *ix, const struct paths *p) {
+static int unpack_store(struct rd *r, const struct index *ix, int storefd, const char *store) {
+	for (uint64_t i = 0; i < ix->n; i++) {
+		const struct ent *e = &ix->e[i];
+		path_set(store, e->name);
+		if (e->kind == K_OUTPUT && remove_tree(storefd, e->name, 0)) return -1;
+	}
+	for (uint64_t i = 0; i < ix->n; i++) {
+		const struct ent *e = &ix->e[i];
+		path_set(store, e->name);
+		if (e->kind == K_STORE && restore_blob(r, e, storefd, e->name, &STORE_RULES)) return -1;
+	}
+	return 0;
+}
+
+static int unpack_all(struct rd *r, const struct index *ix, const struct paths *p, int fill) {
 	const struct ent *run = NULL;
-	int storefd = open_dir(p->store), buildfd = open_dir(p->build);
+	int storefd = open_dir(p->store);
+	if (storefd < 0 || unpack_store(r, ix, storefd, p->store)) return -1;
+	if (fill) return 0;
+	int buildfd = open_dir(p->build);
 	if (mkdir(p->state, 0700) && errno != EEXIST) {
 		path_set(p->state, NULL);
 		return syserr("mkdir");
 	}
 	int statefd = open_dir(p->state);
-	if (storefd < 0 || buildfd < 0 || statefd < 0) return -1;
+	if (buildfd < 0 || statefd < 0) return -1;
 	for (uint64_t i = 0; i < ix->n; i++) {
 		const struct ent *e = &ix->e[i];
-		path_set(p->store, e->name);
-		if (e->kind == K_OUTPUT && remove_tree(storefd, e->name, 0)) return -1;
-	}
-	for (uint64_t i = 0; i < ix->n; i++) {
-		const struct ent *e = &ix->e[i];
-		if (e->kind == K_STORE) {
-			path_set(p->store, e->name);
-			if (restore_blob(r, e, storefd, e->name, &STORE_RULES)) return -1;
-		} else if (e->kind == K_BUILD) {
+		if (e->kind == K_BUILD) {
 			path_set(p->build, NULL);
 			if (restore_blob(r, e, buildfd, NULL, &BUILD_RULES)) return -1;
 		} else if (e->kind == K_RUN) {
@@ -105,6 +124,8 @@ static int unpack_all(struct rd *r, const struct index *ix, const struct paths *
 	if (write_state_file(statefd, OUTPUTS_FILE, r, NULL, ix)) return -1;
 	return write_state_file(statefd, RUN_FILE, r, run, NULL);
 }
+
+enum cmd { CMD_UNPACK, CMD_PACK, CMD_FILL };
 
 /* ---------------------------------------------------------------- platform */
 
@@ -137,6 +158,7 @@ int ioctl(int, unsigned long, ...);
 int statfs(const char *, struct statfs *);
 int mount(const char *, const char *, int, void *);
 int unmount(const char *, int);
+void sync(void);
 
 #define MNT_RDONLY 0x00000001
 #define MNT_UNION 0x00000020
@@ -144,14 +166,16 @@ int unmount(const char *, int);
 #define MNT_FORCE 0x00080000
 #define DKIOCGETBLOCKSIZE 0x40046418UL
 #define DKIOCGETBLOCKCOUNT 0x40086419UL
+#define DKIOCSYNCHRONIZECACHE 0x20006416UL
+#define ROOT_RAW_DEV "/dev/rdisk0"
 #define STORE_DIR "/nix/store"
 #define STORE_DEV "/dev/disk0s2"
 #define SCRATCH_DEV "/dev/disk0s3"
 #define SCRATCH_RO_DIR "/private/var/orchard"
 
-static int plat_paths(int argc, char **argv, int pack, struct paths *p) {
+static int plat_paths(int argc, char **argv, enum cmd cmd, struct paths *p) {
 	(void)argv;
-	(void)pack;
+	(void)cmd;
 	p->stream = "/dev/rmd0";
 	p->store = STORE_DIR;
 	p->build = "/build";
@@ -188,9 +212,27 @@ static int store_open_rw(void) {
 	return hfs_mount(STORE_DEV, STORE_DIR, MNT_UPDATE);
 }
 
-static int store_seal(void) {
+/* XnuDisk turns the flush into an fsync of the whole disk file on the Linux side. */
+static int flush_disk(void) {
+	sync();
+	int fd = open(ROOT_RAW_DEV, O_RDONLY | O_CLOEXEC);
+	path_set(ROOT_RAW_DEV, NULL);
+	if (fd < 0) return syserr("open");
+	int rc = ioctl(fd, DKIOCSYNCHRONIZECACHE) ? syserr("DKIOCSYNCHRONIZECACHE") : 0;
+	close(fd);
+	return rc;
+}
+
+static int store_seal(int fill) {
 	if (hfs_mount(STORE_DEV, STORE_DIR, MNT_UPDATE | MNT_RDONLY)) return -1;
-	return hfs_mount(SCRATCH_DEV, STORE_DIR, MNT_UNION);
+	return fill ? flush_disk() : hfs_mount(SCRATCH_DEV, STORE_DIR, MNT_UNION);
+}
+
+static int store_mount_ro(void) {
+	static struct statfs sf;
+	if (statfs(STORE_DIR, &sf)) return syserr("statfs " STORE_DIR);
+	if (strcmp(sf.f_mntonname, STORE_DIR)) return hfs_mount(STORE_DEV, STORE_DIR, MNT_RDONLY);
+	return strcmp(sf.f_mntfromname, STORE_DEV) ? bad("unexpected file system on " STORE_DIR) : 0;
 }
 
 /* Read the outputs from s3 alone, so leftover builder processes cannot change them. */
@@ -207,12 +249,13 @@ static const char *out_source(const struct paths *p) {
 	return hfs_mount(SCRATCH_DEV, SCRATCH_RO_DIR, MNT_RDONLY) ? NULL : SCRATCH_RO_DIR;
 }
 #else
-static int plat_paths(int argc, char **argv, int pack, struct paths *p) {
-	if (argc != (pack ? 6 : 7)) return -1;
+static int plat_paths(int argc, char **argv, enum cmd cmd, struct paths *p) {
+	static const int nargs[] = {[CMD_UNPACK] = 7, [CMD_PACK] = 6, [CMD_FILL] = 5};
+	if (argc != nargs[cmd]) return -1;
 	p->stream = argv[3];
 	p->store = argv[4];
-	p->build = pack ? NULL : argv[5];
-	p->state = argv[pack ? 5 : 6];
+	p->build = cmd == CMD_UNPACK ? argv[5] : NULL;
+	p->state = cmd == CMD_UNPACK ? argv[6] : cmd == CMD_PACK ? argv[5] : NULL;
 	return 0;
 }
 
@@ -227,7 +270,12 @@ static int store_open_rw(void) {
 	return 0;
 }
 
-static int store_seal(void) {
+static int store_seal(int fill) {
+	(void)fill;
+	return 0;
+}
+
+static int store_mount_ro(void) {
 	return 0;
 }
 
@@ -238,7 +286,7 @@ static const char *out_source(const struct paths *p) {
 
 /* ---------------------------------------------------------------- commands */
 
-static int cmd_unpack(const struct paths *p, const uint8_t nonce[16]) {
+static int cmd_unpack(const struct paths *p, const uint8_t nonce[16], int fill) {
 	struct rd r = {-1, malloc(CHUNK), 0, UINT64_MAX, 0, 0, 0};
 	struct index ix;
 	uint8_t *index;
@@ -250,9 +298,9 @@ static int cmd_unpack(const struct paths *p, const uint8_t nonce[16]) {
 		return EXIT_VERIFY;
 	}
 	if (!r.buf || verify_put(&r, nonce, size, &index, &index_off)) return EXIT_VERIFY;
-	if (parse_index(index, r.plen - index_off, index_off, &ix) || store_open_rw() || unpack_all(&r, &ix, p))
+	if (parse_index(index, r.plen - index_off, index_off, &ix) || store_open_rw() || unpack_all(&r, &ix, p, fill))
 		return EXIT_UNPACK;
-	return store_seal() ? EXIT_MOUNT : 0;
+	return store_seal(fill) ? EXIT_MOUNT : 0;
 }
 
 static int cmd_pack(const struct paths *p, const uint8_t nonce[16]) {
@@ -283,17 +331,20 @@ static int parse_nonce(const char *s, uint8_t out[16]) {
 }
 
 int main(int argc, char **argv) {
+	static const char *const names[] = {[CMD_UNPACK] = "unpack", [CMD_PACK] = "pack", [CMD_FILL] = "fill"};
 	struct paths p;
 	uint8_t nonce[16];
-	int pack = argc > 1 && strcmp(argv[1], "pack") == 0;
-	if (argc < 3 || (!pack && strcmp(argv[1], "unpack")) || plat_paths(argc, argv, pack, &p)) {
-		fprintf(stderr, "usage: orchard-store unpack|pack <nonce>\n");
+	enum cmd cmd = CMD_UNPACK;
+	if (argc == 2 && strcmp(argv[1], "mount") == 0) return store_mount_ro() ? EXIT_MOUNT : 0;
+	while (argc > 1 && cmd <= CMD_FILL && strcmp(argv[1], names[cmd])) cmd++;
+	if (argc < 3 || cmd > CMD_FILL || plat_paths(argc, argv, cmd, &p)) {
+		fprintf(stderr, "usage: orchard-store unpack|pack|fill <nonce> | mount\n");
 		return EXIT_USAGE;
 	}
 	if (parse_nonce(argv[2], nonce)) {
 		fprintf(stderr, "orchard-store: nonce must be 32 lower-case hex digits\n");
-		return pack ? EXIT_PACK : EXIT_VERIFY;
+		return cmd == CMD_PACK ? EXIT_PACK : EXIT_VERIFY;
 	}
-	return pack ? cmd_pack(&p, nonce) : cmd_unpack(&p, nonce);
+	return cmd == CMD_PACK ? cmd_pack(&p, nonce) : cmd_unpack(&p, nonce, cmd == CMD_FILL);
 }
 

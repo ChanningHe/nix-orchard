@@ -307,6 +307,10 @@
             echo "check-ran"
             exit 5
           fi
+          if [ "$1" = "--fill" ]; then
+            echo "fill-args:$#:$2"
+            exit 0
+          fi
           if [ "$1" = "--run" ]; then
             echo "UNPACKING" >&3
             echo "run-args:$#:$2"
@@ -404,8 +408,18 @@
               done, logs = run_framed("FCHECK")
               assert (done, logs) == (b"5", b"check-ran\n"), (done, logs)
 
-              # 4. FRUN only takes a 32-digit lower-case hex nonce
+              # 4. FRUN and FFILL only take a 32-digit lower-case hex nonce
               nonce = "0123456789abcdef0123456789abcdef"
+              for bad in ["FFILL", "FFILL " + nonce.upper(), "FFILL " + nonce + " extra"]:
+                  c = connect()
+                  send_framed(c, bad)
+                  ft, _ = recv_frame(c)
+                  assert ft == 0x14, (bad, ft)
+                  c.close()
+
+              # 4a. FFILL runs the fill and the agent keeps serving: the capture pre-warms next
+              done, logs = run_framed("FFILL " + nonce)
+              assert (done, logs) == (b"0", ("fill-args:2:" + nonce + "\n").encode()), (done, logs)
               for bad in ["FRUN 0", "FRUN 0 " + nonce.upper(), "FRUN 0 " + nonce[:-1], "FRUN 0 " + nonce + "0",
                           "FRUN 0 " + nonce[:-1] + "g", "FRUN 0 " + nonce + " extra"]:
                   c = connect()

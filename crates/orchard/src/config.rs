@@ -420,6 +420,8 @@ pub struct Config {
     pub provisioning: ProvisioningConfig,
     pub external_builder: ExternalBuilderConfig,
     pub tools: ToolPaths,
+    /// The file this config was loaded from; empty when parsed from a string.
+    pub config_path: PathBuf,
 }
 
 fn opt_str<'a>(v: &'a JsonValue, key: &str) -> Option<&'a str> {
@@ -445,7 +447,9 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
-        Self::from_json_str(&raw)
+        let mut cfg = Self::from_json_str(&raw)?;
+        cfg.config_path = path.to_path_buf();
+        Ok(cfg)
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
@@ -649,6 +653,7 @@ impl Config {
             provisioning,
             external_builder,
             tools,
+            config_path: PathBuf::new(),
         };
         cfg.validate()?;
         Ok(cfg)

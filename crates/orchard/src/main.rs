@@ -1,3 +1,4 @@
+mod capture;
 mod ch;
 mod cli;
 mod config;
@@ -10,6 +11,7 @@ mod prewarm;
 mod provision;
 mod rpc;
 mod storage;
+mod store_image;
 mod store_install;
 mod stream;
 mod sys;

@@ -26,6 +26,10 @@
  *   FCHECK
  *     -> runs "<runner> --check" like FWARM (dyld closure self-check)
  *
+ *   FFILL <nonce>
+ *     -> <nonce> as for FRUN; runs "<runner> --fill <nonce>" like FWARM (the
+ *        snapshot capture fills the store image from the stream disk)
+ *
  *   FRUN <epoch> <nonce>
  *     -> <nonce> must be 32 lower-case hex digits (the stream disk nonce), else
  *        0x14 ERR; settimeofday(epoch) if epoch > 0, sends 0x10 OK "", closes
@@ -644,6 +648,21 @@ int main(int argc, char **argv, char **envp) {
 
         if (strcmp(toks[0], "FCHECK") == 0) {
             char *cargv[] = {"/bin/sh", runner, "--check", NULL};
+            int rc = run_child_framed(cfd, lfd, ufd, cargv, envp);
+            char rc_buf[32];
+            snprintf(rc_buf, sizeof(rc_buf), "%d", rc);
+            write_frame_str(cfd, FRAME_DONE, rc_buf);
+            close(cfd);
+            continue;
+        }
+
+        if (strcmp(toks[0], "FFILL") == 0) {
+            if (ntoks != 2 || !is_nonce(toks[1])) {
+                write_frame_str(cfd, FRAME_ERR, "invalid FFILL arguments");
+                close(cfd);
+                continue;
+            }
+            char *cargv[] = {"/bin/sh", runner, "--fill", toks[1], NULL};
             int rc = run_child_framed(cfd, lfd, ufd, cargv, envp);
             char rc_buf[32];
             snprintf(rc_buf, sizeof(rc_buf), "%d", rc);

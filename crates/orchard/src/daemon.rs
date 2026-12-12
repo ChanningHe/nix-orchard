@@ -2,6 +2,7 @@
 //! Unix control socket RPC server, `ssh-ng` (persistent & ephemeral TCP proxy)
 //! lifecycle manager, and `external-builder` concurrency & telemetry coordinator.
 
+use crate::capture;
 use crate::ch;
 use crate::config::{Backend, Config, LifecycleMode, Mode, NetMode, StorageMode};
 use crate::external_builder;
@@ -1293,7 +1294,7 @@ fn handle_rpc_client(state: Arc<DaemonState>, mut stream: UnixStream) {
             let res = match state.cfg.mode {
                 Mode::ExternalBuilder => {
                     let st_for_swap = Arc::clone(&state);
-                    external_builder::capture_external_snapshot_with_swap_hook(
+                    capture::capture_external_snapshot_with_swap_hook(
                         &state.cfg,
                         debug,
                         move || {
@@ -1740,7 +1741,7 @@ fn spawn_bootstrap_thread(state: Arc<DaemonState>) {
                                 "capturing initial Cloud Hypervisor warm snapshot",
                             );
                             let st_for_swap = Arc::clone(&state);
-                            match external_builder::capture_external_snapshot_with_swap_hook(
+                            match capture::capture_external_snapshot_with_swap_hook(
                                 &state.cfg,
                                 false,
                                 move || {

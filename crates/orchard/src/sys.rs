@@ -4,7 +4,7 @@
 use std::ffi::{c_char, c_int, c_long, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, UdpSocket};
+use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -562,11 +562,6 @@ pub fn sd_notify(state: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn pick_free_tcp_port() -> io::Result<u16> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    Ok(listener.local_addr()?.port())
-}
-
 /// Move this process into a fresh user+net namespace whose only interface is `lo`.
 ///
 /// The uid/gid map is the identity, never root: the `nix-store --restore` that
@@ -742,6 +737,7 @@ pub fn write_cpio_newc_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp_path(name: &str) -> std::path::PathBuf {

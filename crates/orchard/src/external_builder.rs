@@ -11,6 +11,7 @@ use crate::json::{self, JsonValue};
 use crate::prewarm::{self, PrewarmMeta};
 use crate::rpc;
 use crate::storage;
+use crate::store_image::{self, ImagePlan};
 use crate::store_install;
 use crate::stream::{self, Nonce, PutPlan};
 use crate::sys::{self, FileLock};
@@ -33,9 +34,10 @@ pub const FRAME_DONE: u8 = 0x13;
 pub const FRAME_ERR: u8 = 0x14;
 pub const FRAME_PONG: u8 = 0x15;
 
-/// Port passt forwards to the guest control agent, inside the build's namespace.
-const CTRL_PORT: u16 = 17777;
-const MIB: u64 = 1 << 20;
+/// Port passt forwards to the guest control agent, inside the private
+/// namespace of the build or capture.
+pub(crate) const CTRL_PORT: u16 = 17777;
+pub(crate) const MIB: u64 = 1 << 20;
 
 #[derive(Debug, Clone)]
 pub struct BuildRequest {
@@ -160,8 +162,9 @@ impl BuildRequest {
             .collect()
     }
 
-    /// Each input's base name with the path its contents are read from.
-    fn input_sources(&self) -> Result<Vec<(String, PathBuf)>, String> {
+    /// The inputs the guest's store image lacks: each base name with the path
+    /// its contents are read from.
+    fn input_sources(&self, image: &BTreeSet<String>) -> Result<Vec<(String, PathBuf)>, String> {
         let mut names = BTreeSet::new();
         for p in &self.input_paths {
             names.insert(self.store_name(p, "input")?);
@@ -169,16 +172,24 @@ impl BuildRequest {
         let real = Path::new(&self.real_store_dir);
         Ok(names
             .into_iter()
+            .filter(|n| !image.contains(*n))
             .map(|n| (n.to_string(), real.join(n)))
             .collect())
     }
 }
 
 /// Create the stream disk `stream_path` and write this build's PUT to it
-/// (`orchard stream-put`). Returns the payload length.
-pub fn put_build(cfg: &Config, req: &BuildRequest, stream_path: &Path, nonce: &Nonce) -> Result<u64, String> {
+/// (`orchard stream-put`): the inputs outside `image`, the names the guest's
+/// store image already holds. Returns the payload length.
+pub fn put_build(
+    cfg: &Config,
+    req: &BuildRequest,
+    stream_path: &Path,
+    nonce: &Nonce,
+    image: &BTreeSet<String>,
+) -> Result<u64, String> {
     let outputs = req.output_names()?;
-    let inputs = req.input_sources()?;
+    let inputs = req.input_sources(image)?;
     let run_sh = generate_run_script(req, cfg.resources.cpus);
     let plan = PutPlan {
         outputs: &outputs,
@@ -267,14 +278,22 @@ pub struct SnapshotMeta {
     pub fingerprint: String,
     pub created_epoch: u64,
     pub prewarm: Option<PrewarmMeta>,
+    /// The store paths the snapshot's image (`disk0s2`) holds.
+    pub store_image: BTreeSet<String>,
 }
 
-fn snapshot_meta_json(fp: &str, epoch: u64, prewarm: &PrewarmMeta) -> JsonValue {
+pub(crate) fn snapshot_meta_json(
+    fp: &str,
+    epoch: u64,
+    prewarm: &PrewarmMeta,
+    image: &ImagePlan,
+) -> JsonValue {
     JsonValue::object([
-        ("version", JsonValue::from(3)),
+        ("version", JsonValue::from(4)),
         ("fingerprint", JsonValue::from(fp)),
         ("created_epoch", JsonValue::from(epoch)),
         ("prewarm", prewarm.to_json()),
+        ("store_image", store_image::manifest_json(image)),
     ])
 }
 
@@ -295,10 +314,12 @@ pub fn read_snapshot_meta(snapshot_dir: &Path) -> Option<SnapshotMeta> {
     let fingerprint = val.get_str("fingerprint")?.to_string();
     let created_epoch = val.get_u64("created_epoch").unwrap_or(0);
     let prewarm = val.get("prewarm").and_then(PrewarmMeta::from_json);
+    let store_image = store_image::manifest_from_json(val.get("store_image"))?;
     Some(SnapshotMeta {
         fingerprint,
         created_epoch,
         prewarm,
+        store_image,
     })
 }
 
@@ -336,7 +357,10 @@ pub fn snapshot_lock_path(snapshot_dir: &Path) -> PathBuf {
 
 /// Create a fresh `0700` randomized directory (never reusing an existing or
 /// attacker-precreated path), keeping Unix socket paths inside it under 100 bytes.
-fn create_secure_temp_dir(preferred_base: Option<&Path>, prefix: &str) -> io::Result<PathBuf> {
+pub(crate) fn create_secure_temp_dir(
+    preferred_base: Option<&Path>,
+    prefix: &str,
+) -> io::Result<PathBuf> {
     let pid = sys::current_pid();
     let mut bases: Vec<&Path> = Vec::new();
     if let Some(base) = preferred_base {
@@ -509,7 +533,7 @@ impl Drop for SlotGuard {
 
 // --- Framed guest control protocol ---
 
-fn write_framed_cmd(stream: &mut TcpStream, cmd: &str) -> io::Result<()> {
+pub(crate) fn write_framed_cmd(stream: &mut TcpStream, cmd: &str) -> io::Result<()> {
     let bytes = cmd.as_bytes();
     let len = bytes.len() as u32;
     let mut header = [0u8; 5];
@@ -522,7 +546,7 @@ fn write_framed_cmd(stream: &mut TcpStream, cmd: &str) -> io::Result<()> {
 
 /// Read one guest frame `[type: u8][len: u32 BE][payload]`.
 /// Returns `Ok(None)` on clean EOF, `Err(InvalidData)` if first byte is not a valid frame type.
-fn read_guest_frame(stream: &mut TcpStream) -> io::Result<Option<(u8, Vec<u8>)>> {
+pub(crate) fn read_guest_frame(stream: &mut TcpStream) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut ftype = [0u8; 1];
     match stream.read_exact(&mut ftype) {
         Ok(()) => {}
@@ -564,7 +588,7 @@ fn try_framed_ping(ctrl_port: u16, timeout: Duration) -> bool {
         && matches!(read_guest_frame(&mut s), Ok(Some((FRAME_PONG | FRAME_OK, _))))
 }
 
-fn wait_for_guest_ping(
+pub(crate) fn wait_for_guest_ping(
     ctrl_port: u16,
     ch_proc: &mut ManagedChild,
     timeout: Duration,
@@ -588,143 +612,6 @@ fn wait_for_guest_ping(
         "timed out after {}s waiting for guest orchard-ext-ctl FPING",
         timeout.as_secs()
     ))
-}
-
-/// Send one framed command and collect its streamed output until `DONE`.
-fn run_framed_command(
-    ctrl_port: u16,
-    cmd: &str,
-    timeout: Duration,
-) -> Result<(i32, String), String> {
-    let verb = cmd.split_whitespace().next().unwrap_or("?");
-    let addr = SocketAddr::from(([127, 0, 0, 1], ctrl_port));
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("connect for {verb} failed: {e}"))?;
-    let _ = s.set_nodelay(true);
-    let _ = s.set_read_timeout(Some(timeout));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    write_framed_cmd(&mut s, cmd).map_err(|e| format!("write {verb} failed: {e}"))?;
-    let mut log = Vec::new();
-    loop {
-        match read_guest_frame(&mut s) {
-            Ok(Some((FRAME_DONE, payload))) => {
-                let rc = String::from_utf8_lossy(&payload)
-                    .split_whitespace()
-                    .next()
-                    .and_then(|t| t.parse().ok())
-                    .unwrap_or(1);
-                return Ok((rc, String::from_utf8_lossy(&log).into_owned()));
-            }
-            Ok(Some((FRAME_LOG, payload))) => log.extend_from_slice(&payload),
-            Ok(Some((FRAME_STAGE | FRAME_OK, _))) => continue,
-            Ok(Some((FRAME_ERR, payload))) => {
-                return Err(format!(
-                    "guest {verb} error: {}",
-                    String::from_utf8_lossy(&payload)
-                ));
-            }
-            Ok(other) => return Err(format!("unexpected {verb} frame: {other:?}")),
-            Err(e) => return Err(format!("{verb} read failed: {e}")),
-        }
-    }
-}
-
-/// Upper bound for mounting the store and pre-warming in the capture guest;
-/// `dyld-prewarm` kills each child after 10 s, so this only trips on a hung guest.
-const FWARM_TIMEOUT: Duration = Duration::from_secs(600);
-
-struct WarmOutcome {
-    roots: usize,
-    report: BTreeMap<String, String>,
-}
-
-fn guest_warm_store(
-    ctrl_port: u16,
-    jobs: u32,
-    roots: &[String],
-    debug: bool,
-) -> Result<WarmOutcome, String> {
-    let (cmd, used) = prewarm::fwarm_command(jobs, roots);
-    if used < roots.len() {
-        eprintln!(
-            "orchard(snap): WARN: FWARM frame holds {used} of {} pre-warm roots",
-            roots.len()
-        );
-    }
-    let (rc, log) = run_framed_command(ctrl_port, &cmd, FWARM_TIMEOUT)?;
-    if debug {
-        eprint!("{log}");
-    }
-    if rc != 0 {
-        return Err(format!("guest FWARM returned rc={rc}: {}", log.trim()));
-    }
-    Ok(WarmOutcome {
-        roots: used,
-        report: prewarm::parse_report(&log),
-    })
-}
-
-/// Self-check right before `vm.pause`, in the boot and mounts the snapshot
-/// captures. A capture VM resumed after `vm.snapshot` never answers on its
-/// vhost-user network again, so the check cannot run after the snapshot; the
-/// probe (`true --version` when available) exits and leaves no process behind.
-fn finish_prewarm(ctrl_port: u16, warm: &WarmOutcome, debug: bool) -> PrewarmMeta {
-    let num = |r: &BTreeMap<String, String>, k: &str| -> u64 {
-        r.get(k).and_then(|v| v.parse().ok()).unwrap_or(0)
-    };
-    let secs: f64 = warm
-        .report
-        .get("secs")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0);
-    let mut meta = PrewarmMeta {
-        roots: warm.roots as u64,
-        built: num(&warm.report, "built"),
-        rejected: num(&warm.report, "rejected"),
-        closures: 0,
-        prewarm_ms: (secs * 1000.0) as u64,
-        selfcheck: "fail".into(),
-        error: None,
-    };
-    let tool_rc = warm
-        .report
-        .get("rc")
-        .map(String::as_str)
-        .unwrap_or("missing");
-    if tool_rc != "0" {
-        meta.error = Some(format!("dyld-prewarm exit status {tool_rc}"));
-    }
-    match run_framed_command(ctrl_port, "FCHECK", Duration::from_secs(60)) {
-        Ok((rc, log)) => {
-            if debug {
-                eprint!("{log}");
-            }
-            meta.closures = num(&prewarm::parse_report(&log), "closures");
-            if rc == 0 {
-                meta.selfcheck = "pass".into();
-            } else {
-                meta.error
-                    .get_or_insert(format!("self-check exit status {rc}: {}", log.trim()));
-            }
-        }
-        Err(e) => meta.error = Some(format!("self-check failed: {e}")),
-    }
-    meta
-}
-
-/// The pre-warm roots for this capture: hot paths with a trusted signature.
-fn prewarm_roots(cfg: &Config) -> Result<Vec<String>, String> {
-    let hot = prewarm::load_history(&cfg.state_dir).hot_set();
-    if hot.is_empty() {
-        return Ok(Vec::new());
-    }
-    let trusted = prewarm::select_trusted(&cfg.tools.nix, &hot)?;
-    eprintln!(
-        "orchard(snap): pre-warm set: {} hot paths, {} with a trusted signature",
-        hot.len(),
-        trusted.len()
-    );
-    Ok(trusted)
 }
 
 /// Floor for waiting on the FRUN acknowledgement once the agent answered FPING.
@@ -824,7 +711,7 @@ fn forward_guest_frames(
 }
 
 /// Create a sparse, all-zero disk image of `bytes`, readable by the owner only.
-fn create_sparse_disk(path: &Path, bytes: u64) -> io::Result<()> {
+pub(crate) fn create_sparse_disk(path: &Path, bytes: u64) -> io::Result<()> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1011,9 +898,14 @@ pub fn run_external_build(
     };
 
     let fp = cfg.snapshot_fingerprint();
-    let use_snapshot = cfg.lifecycle.snapshot_enable
-        && snap_lock_ready
-        && snapshot_is_valid(snap_dir, &fp).is_some();
+    let snap_meta = if cfg.lifecycle.snapshot_enable && snap_lock_ready {
+        snapshot_is_valid(snap_dir, &fp)
+    } else {
+        None
+    };
+    let use_snapshot = snap_meta.is_some();
+    // A cold boot starts from the base disk, whose store image is empty.
+    let image = snap_meta.map(|m| m.store_image).unwrap_or_default();
     if cfg.lifecycle.snapshot_enable && !use_snapshot && debug {
         eprintln!(
             "orchard(ext): warm snapshot {} absent or stale; falling back to cold boot",
@@ -1034,7 +926,7 @@ pub fn run_external_build(
         }
     };
     let t_put = Instant::now();
-    let put_bytes = match put_build(cfg, &req, &files.stream_disk, &nonce) {
+    let put_bytes = match put_build(cfg, &req, &files.stream_disk, &nonce, &image) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("orchard(ext): {e}");
@@ -1181,203 +1073,6 @@ pub fn run_external_build(
     exit_status
 }
 
-/// Capture a warm Cloud Hypervisor snapshot for `external-builder` mode using
-/// native HTTP API (`vm.pause` + `vm.snapshot`) and atomic directory replacement
-/// guarded by an exclusive `flock`.
-pub fn capture_external_snapshot(cfg: &Config, debug: bool) -> Result<JsonValue, String> {
-    capture_external_snapshot_with_swap_hook(cfg, debug, || ())
-}
-
-/// Variant of `capture_external_snapshot` allowing `orchard daemon` to pause new
-/// `acquire_slot` requests right before taking the exclusive snapshot swap lock
-/// so active builds drain cleanly without starving `LOCK_EX`.
-pub fn capture_external_snapshot_with_swap_hook<G, F>(
-    cfg: &Config,
-    debug: bool,
-    on_before_swap: F,
-) -> Result<JsonValue, String>
-where
-    F: FnOnce() -> G,
-{
-    let snap_dir = &cfg.external_builder.snapshot_dir;
-    if let Some(parent) = snap_dir.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
-
-    let pid = sys::current_pid();
-    let tmp_snap = PathBuf::from(format!("{}.tmp.{pid}", snap_dir.display()));
-    storage::make_writable_and_remove_all(&tmp_snap);
-    fs::create_dir_all(tmp_snap.join("vm"))
-        .map_err(|e| format!("failed to create {}: {e}", tmp_snap.display()))?;
-
-    let work_dir = create_secure_temp_dir(Some(&cfg.runtime_dir), "orchard-cap")
-        .map_err(|e| format!("failed to create private capture dir: {e}"))?;
-
-    // Place temporary capture disk inside tmp_snap (same filesystem as base_disk
-    // and disk-snap.raw) so ZFS/Btrfs FICLONE reflinks stay instant and /run tmpfs
-    // is never filled with a multi-GiB disk image.
-    let disk_overlay = tmp_snap.join(".disk-capture.raw");
-    // All zeroes: the snapshot's second disk, which every build replaces
-    // with its own stream disk.
-    let stream_placeholder = tmp_snap.join(".stream-capture.raw");
-    let console_log = work_dir.join("console.log");
-    let passt_sock = work_dir.join("p.sock");
-    let api_sock = work_dir.join("a.sock");
-
-    let result = (|| -> Result<JsonValue, String> {
-        let t0 = Instant::now();
-        let initrd_path = ch::prepare_combined_initrd(
-            &cfg.tools.guest_base_initrd,
-            &cfg.resolved_kc_path(),
-            &cfg.initrd_cache_dir(),
-        )
-        .map_err(|e| format!("failed to prepare combined initrd: {e}"))?;
-
-        storage::clone_disk_cow(&cfg.resolved_disk_path(), &disk_overlay)
-            .map_err(|e| format!("failed to clone base disk: {e}"))?;
-        let disk_is_qcow2 = storage::is_qcow2(&disk_overlay);
-        create_sparse_disk(&stream_placeholder, cfg.external_builder.stream_disk_mib * MIB)
-            .map_err(|e| format!("failed to create the stream disk placeholder: {e}"))?;
-
-        let ctrl_port = sys::pick_free_tcp_port()
-            .map_err(|e| format!("failed to allocate control port: {e}"))?;
-        let _passt = vmm::start_passt_external(&cfg.tools.passt, &passt_sock, ctrl_port, debug)?;
-
-        let (roots, roots_err) = match prewarm_roots(cfg) {
-            Ok(r) => (r, None),
-            Err(e) => (Vec::new(), Some(format!("pre-warm set: {e}"))),
-        };
-
-        let mut ch_proc = vmm::start_cloud_hypervisor_cold(
-            cfg,
-            &ChColdParams {
-                api_sock: &api_sock,
-                initrd_path: &initrd_path,
-                disk_path: &disk_overlay,
-                disk_is_qcow2,
-                second_disk: Some(&stream_placeholder),
-                passt_sock: Some(&passt_sock),
-                tap_iface: None,
-                console_log: &console_log,
-                quiet_console: !debug,
-                debug,
-            },
-        )?;
-
-        eprintln!("orchard(snap): booting macOS VM to capture external-builder warm snapshot...");
-        wait_for_guest_ping(
-            ctrl_port,
-            &mut ch_proc,
-            Duration::from_secs(cfg.lifecycle.boot_timeout_sec.max(90)),
-        )?;
-        let ready_ms = t0.elapsed().as_millis() as u64;
-        eprintln!(
-            "orchard(snap): guest orchard-ext-ctl ready in {:.2}s",
-            ready_ms as f64 / 1000.0
-        );
-
-        let warm = guest_warm_store(
-            ctrl_port,
-            cfg.resources.cpus,
-            &roots,
-            debug,
-        )?;
-        let prewarm_meta = if warm.roots == 0 {
-            PrewarmMeta::skipped(roots_err)
-        } else {
-            finish_prewarm(ctrl_port, &warm, debug)
-        };
-        if let Some(e) = &prewarm_meta.error {
-            eprintln!("orchard(snap): WARN: dyld pre-warm degraded, snapshot kept: {e}");
-        }
-        // The agent serves one connection at a time: answering again proves
-        // the FWARM/FCHECK children are gone before the snapshot.
-        wait_for_guest_ping(ctrl_port, &mut ch_proc, Duration::from_secs(5))?;
-        eprintln!("orchard(snap): pre-warm roots={}", warm.roots);
-
-        thread::sleep(Duration::from_millis(50));
-        ch::vm_pause(&api_sock).map_err(|e| format!("vm.pause failed: {e}"))?;
-        let dest_url = format!("file://{}/vm", tmp_snap.display());
-        ch::vm_snapshot(&api_sock, &dest_url).map_err(|e| format!("vm.snapshot failed: {e}"))?;
-        make_snapshot_group_readable(&tmp_snap)
-            .map_err(|e| format!("failed to make snapshot group-readable: {e}"))?;
-
-        let disk_snap = tmp_snap.join("disk-snap.raw");
-        let clone_method = storage::clone_disk_cow(&disk_overlay, &disk_snap)
-            .map_err(|e| format!("failed to freeze disk snapshot: {e}"))?;
-
-        let epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let fp = cfg.snapshot_fingerprint();
-        let meta = snapshot_meta_json(&fp, epoch, &prewarm_meta);
-        fs::write(tmp_snap.join("meta.json"), meta.to_string_pretty() + "\n")
-            .map_err(|e| format!("failed to write meta.json: {e}"))?;
-
-        // Shut down capture VM & helpers and remove temporary capture disk before swap
-        drop(ch_proc);
-        drop(_passt);
-        let _ = fs::remove_file(&disk_overlay);
-        let _ = fs::remove_file(&stream_placeholder);
-
-        // Coordinate with daemon coordinator (if running) so new acquire_slot calls
-        // pause briefly while active builds drain, preventing LOCK_EX starvation.
-        let _swap_guard = on_before_swap();
-
-        let lock_path = snapshot_lock_path(snap_dir);
-        let _ = sys::ensure_readable_lock_file(&lock_path);
-        let _ex_lock = FileLock::lock_exclusive(&lock_path)
-            .map_err(|e| format!("failed to acquire exclusive snapshot lock: {e}"))?;
-
-        let old_snap = PathBuf::from(format!("{}.old.{pid}", snap_dir.display()));
-        if old_snap.exists() {
-            storage::make_writable_and_remove_all(&old_snap);
-        }
-        if snap_dir.exists() {
-            fs::rename(snap_dir, &old_snap)
-                .map_err(|e| format!("failed to move previous snapshot aside: {e}"))?;
-        }
-        if let Err(e) = fs::rename(&tmp_snap, snap_dir) {
-            if old_snap.exists() {
-                let _ = fs::rename(&old_snap, snap_dir);
-            }
-            return Err(format!("failed to swap new snapshot into place: {e}"));
-        }
-        if old_snap.exists() {
-            storage::make_writable_and_remove_all(&old_snap);
-        }
-
-        let total_ms = t0.elapsed().as_millis() as u64;
-        eprintln!(
-            "orchard(snap): warm snapshot saved at {} (disk={}, total={:.2}s)",
-            snap_dir.display(),
-            clone_method.as_str(),
-            total_ms as f64 / 1000.0
-        );
-
-        Ok(JsonValue::object([
-            ("snapshot_dir", JsonValue::from(snap_dir.to_string_lossy().as_ref())),
-            ("fingerprint", JsonValue::from(fp)),
-            ("ready_ms", JsonValue::from(ready_ms)),
-            ("total_ms", JsonValue::from(total_ms)),
-            ("disk_clone_method", JsonValue::from(clone_method.as_str())),
-            ("prewarm", prewarm_meta.to_json()),
-        ]))
-    })();
-
-    if result.is_err() {
-        if debug {
-            vmm::dump_console_tail(&console_log, 80);
-        }
-        storage::make_writable_and_remove_all(&tmp_snap);
-    }
-    storage::make_writable_and_remove_all(&work_dir);
-
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1442,11 +1137,16 @@ mod tests {
             selfcheck: "pass".into(),
             error: Some("dyld-prewarm exit status 3".into()),
         };
-        let meta = snapshot_meta_json("fp-1", 1797000000, &pw);
+        let image = ImagePlan {
+            names: [A, B].into_iter().map(String::from).collect(),
+            ..ImagePlan::default()
+        };
+        let meta = snapshot_meta_json("fp-1", 1797000000, &pw, &image);
         let dir = fake_snapshot_dir("new", &(meta.to_string_pretty() + "\n"));
         let got = read_snapshot_meta(&dir).unwrap();
         assert_eq!(got.fingerprint, "fp-1");
         assert_eq!(got.prewarm, Some(pw));
+        assert_eq!(got.store_image, image.names);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1458,6 +1158,7 @@ mod tests {
         );
         let got = read_snapshot_meta(&dir).unwrap();
         assert_eq!((got.fingerprint.as_str(), got.prewarm), ("fp-0", None));
+        assert!(got.store_image.is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1515,6 +1216,27 @@ mod tests {
         assert!(script.contains("'NIX_LD_USE_RESPONSE_FILE=1'"));
         assert!(script.contains("exec /usr/bin/env -i \\"));
         assert!(script.contains("'builder'\"'\"'s.sh'"));
+    }
+
+    const A: &str = "0wr4nv5ngk78c522lwaj9pplz3ynbkya-clang-21.1.8-lib";
+    const B: &str = "1vqy2528fc59p2nmrmxqvxji948n35sg-ld64-957.1";
+
+    #[test]
+    fn put_leaves_out_the_inputs_the_store_image_holds() {
+        let raw = format!(
+            r#"{{"version": 1, "system": "aarch64-darwin", "builder": "/bin/sh", "args": [], "env": {{}},
+              "inputPaths": ["/nix/store/{A}", "/nix/store/{B}"], "outputs": {{}},
+              "storeDir": "/nix/store", "realStoreDir": "/real/store",
+              "tmpDir": "/t/build", "topTmpDir": "/t"}}"#
+        );
+        let req = BuildRequest::from_json_str(&raw).unwrap();
+        let image: BTreeSet<String> = [A.to_string()].into();
+        let delta = req.input_sources(&image).unwrap();
+        assert_eq!(
+            delta,
+            vec![(B.to_string(), PathBuf::from(format!("/real/store/{B}")))]
+        );
+        assert_eq!(req.input_sources(&BTreeSet::new()).unwrap().len(), 2);
     }
 
     #[test]

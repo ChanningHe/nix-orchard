@@ -6,6 +6,7 @@
 Linux CLI of the tool under test:
     orchard-store unpack <nonce> <stream> <store> <build> <state>
     orchard-store pack   <nonce> <stream> <store> <state>
+    orchard-store fill   <nonce> <stream> <store>
 """
 import hashlib
 import os
@@ -109,6 +110,9 @@ class Env:
     def unpack(self, nonce=NONCE):
         return self.run("unpack", nonce.hex(), self.stream, self.store, self.build, self.state)
 
+    def fill(self):
+        return self.run("fill", NONCE.hex(), self.stream, self.store)
+
     def pack(self):
         return self.run("pack", NONCE.hex(), self.stream, self.store, self.state)
 
@@ -195,6 +199,21 @@ class OrchardStoreTest(unittest.TestCase):
         modes = {os.path.relpath(os.path.join(d, n), e.build): stat.S_IMODE(os.lstat(os.path.join(d, n)).st_mode)
                  for d, ds, fs in os.walk(e.build) for n in ds + fs}
         self.assertEqual(modes, {".attrs.json": 0o644, "sub": 0o755, "sub/tool": 0o755})
+
+    def test_build_unpacks_its_delta_onto_a_filled_store(self):
+        # The capture fills the store image; a build restored from that snapshot
+        # unpacks the inputs the image lacks with the same state directory.
+        e = self.env()
+        self.put(e, [(OUTPUT, OUT_MISSING, b""), (STORE, IN_TREE, self.nars[IN_TREE]),
+                     (BUILD, b"", self.build_nar), (RUN, b"", RUN_SH)])
+        self.assertEqual(e.fill(), 0)
+        self.assertEqual((os.listdir(e.build), os.listdir(e.state)), ([], []))
+        self.put(e, [(OUTPUT, OUT_DIR, b""), (STORE, IN_FILE, self.nars[IN_FILE]),
+                     (BUILD, b"", self.build_nar), (RUN, b"", RUN_SH)])
+        self.assertEqual(e.unpack(), 0)
+        for name in (IN_TREE, IN_FILE):
+            self.assertEqual(nix_dump(os.path.join(e.store, name.decode())), self.nars[name], name)
+        self.assertEqual(nix_dump(e.build), self.build_nar)
 
     # ------------------------------------------------------------ rejected PUT
 

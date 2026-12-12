@@ -1,5 +1,6 @@
 //! Ergonomic CLI interface for `orchard`.
 
+use crate::capture;
 use crate::config::{Backend, Config, Mode};
 use crate::daemon;
 use crate::external_builder;
@@ -31,7 +32,8 @@ COMMANDS:
   external-build <build.json> [--timing-file <path>] [--debug]
                                               Execute a Nix 2.32+ external-builder request
   stream-put <build.json> <stream-file> <nonce-hex>
-                                              Write a build's PUT stream disk (the build path's step)
+                                              Write a build's PUT stream disk (the build path's
+                                              step, for a cold boot: every input)
   stream-get <build.json> <stream-file> <nonce-hex>
                                               Verify an OUT stream disk and install the outputs
   status [--json]                             Show mode-aware service, VM & snapshot status
@@ -150,6 +152,7 @@ pub fn run(args: Vec<String>) -> i32 {
         "daemon" => daemon::run_daemon(cfg),
         "external-build" => cmd_external_build(&cfg, &cmd_args),
         "stream-put" | "stream-get" => cmd_stream(&cfg, &cmd, &cmd_args),
+        capture::CHILD_COMMAND => capture::run_capture_child(&cfg, &cmd_args),
         "status" => cmd_status(&cfg, json_output),
         "doctor" => cmd_doctor(&cfg, json_output),
         "snapshot" | "warm-snapshot" => cmd_snapshot(&cfg, &cmd_args, json_output),
@@ -181,7 +184,8 @@ fn cmd_stream(cfg: &Config, cmd: &str, args: &[String]) -> i32 {
         let req = external_builder::BuildRequest::from_json_str(&raw)?;
         let stream_file = Path::new(stream_file);
         if cmd == "stream-put" {
-            external_builder::put_build(cfg, &req, stream_file, &nonce).map(drop)
+            external_builder::put_build(cfg, &req, stream_file, &nonce, &Default::default())
+                .map(drop)
         } else {
             external_builder::get_build(cfg, &req, stream_file, &nonce).map(drop)
         }
@@ -841,7 +845,7 @@ fn cmd_snapshot(cfg: &Config, args: &[String], as_json: bool) -> i32 {
 
     match cfg.mode {
         Mode::ExternalBuilder => {
-            match external_builder::capture_external_snapshot(cfg, debug) {
+            match capture::capture_external_snapshot(cfg, debug) {
                 Ok(data) => {
                     if as_json {
                         println!("{}", data.to_string_pretty());
